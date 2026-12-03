@@ -22,6 +22,7 @@
       <button class="nav-pill" data-page="sources">发布者</button>
       <button class="nav-pill" data-page="viz">可视化</button>
       <button class="nav-pill" data-page="map">地图</button>
+      <button class="nav-pill" data-page="brief">简报</button>
       <button class="nav-pill" data-page="settings">设置</button>
     </nav>
     <div class="top-actions">
@@ -279,321 +280,444 @@
 
   <!-- ===== 地图页面 ===== -->
   <div id="page-map" class="page">
-    <div class="dev-placeholder">
-      <div class="dev-placeholder-icon">🗺️</div>
-      <h2>地图模块正在开发中</h2>
-      <p>该模块将支持在地图上查看新闻事发地、发布者总部及行政边界。</p>
-      <p class="dev-placeholder-hint">敬请期待后续版本。已填写的地图 API Key 与样式 ID 会保留在设置中。</p>
-    </div>
+    <main class="map-layout">
+      <section class="map-main">
+        <div class="section-head">
+          <h2>事件发生地</h2>
+          <span id="map-count" class="count">0 条</span>
+          <div class="seg-tabs" id="map-range-tabs">
+            <button class="seg-btn" data-range="1">今日</button>
+            <button class="seg-btn active" data-range="7">近 7 天</button>
+            <button class="seg-btn" data-range="30">近 30 天</button>
+          </div>
+          <div class="seg-tabs" id="map-mode-tabs">
+            <button class="seg-btn" data-mode="matrix">矩阵</button>
+            <button class="seg-btn active" data-mode="world">轮廓</button>
+          </div>
+          <div class="seg-tabs" id="map-source-tabs">
+            <button class="seg-btn active" data-source="rule">规则</button>
+            <button class="seg-btn" data-source="ai">AI</button>
+          </div>
+          <div class="seg-tabs" id="map-color-tabs">
+            <button class="seg-btn active" data-color="heat">热度</button>
+            <button class="seg-btn" data-color="type">类型</button>
+          </div>
+          <span class="head-actions">
+            <button id="map-reidentify-btn" class="btn-ghost sm" title="清空识别缓存并重新识别">重新识别</button>
+          </span>
+        </div>
+        <div class="map-legend" id="map-legend">
+          <span class="legend-title">事件数</span>
+          <span class="legend-item"><i class="legend-dot lv1"></i>1-3</span>
+          <span class="legend-item"><i class="legend-dot lv2"></i>4-10</span>
+          <span class="legend-item"><i class="legend-dot lv3"></i>10+</span>
+          <span id="map-unlocated" class="legend-unlocated"></span>
+          <span class="legend-note">按新闻事发地统计，不使用发布者所在地</span>
+        </div>
+        <div id="map-progress" class="map-progress hidden">
+          <div class="mp-bar"><div id="map-progress-fill" class="mp-fill"></div></div>
+          <span id="map-progress-text" class="mp-text"></span>
+          <button id="map-progress-stop" class="btn-ghost sm">取消</button>
+        </div>
+        <div id="geo-world" class="geo-world"></div>
+        <div id="geo-matrix" class="geo-matrix hidden">
+          <div class="placeholder">正在识别新闻事发地…</div>
+        </div>
+      </section>
+
+      <aside class="map-side">
+        <div class="map-side-head">
+          <div class="seg-tabs" id="map-list-tabs">
+            <button class="seg-btn active" data-list="unlocated">未定位</button>
+            <button class="seg-btn" data-list="region">当前地区</button>
+          </div>
+          <div class="map-side-tools">
+            <button id="map-list-mode-btn" class="btn-ghost sm" title="切换列表 / 卡片">列表</button>
+            <button id="map-pin-btn" class="btn-ghost sm active" title="置顶收藏与重点关注">置顶</button>
+          </div>
+        </div>
+        <div id="map-side-title" class="map-side-title">未定位（0）</div>
+        <div id="map-city-chips" class="map-city-chips hidden"></div>
+        <div id="map-list" class="map-list rows"></div>
+      </aside>
+    </main>
   </div>
 
   <!-- ===== 设置页面 ===== -->
+  <!-- ===== 简报页面 ===== -->
+  <div id="page-brief" class="page">
+    <main class="brief-layout">
+      <aside class="brief-side">
+        <div class="brief-side-head">
+          <h2>简报</h2>
+          <button id="brief-new" class="btn-primary sm">生成</button>
+        </div>
+        <div id="brief-list" class="brief-list">
+          <div class="placeholder">暂无简报</div>
+        </div>
+      </aside>
+      <section class="brief-main">
+        <div class="brief-toolbar">
+          <span id="brief-title" class="brief-title"></span>
+          <span class="brief-tools">
+            <button id="brief-copy" class="btn-ghost sm">复制</button>
+            <button id="brief-export" class="btn-ghost sm">导出</button>
+            <button id="brief-delete" class="btn-ghost sm">删除</button>
+          </span>
+        </div>
+        <div id="brief-view" class="brief-view">
+          <div class="placeholder">选择左侧简报查看，或点击「生成」。</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
   <div id="page-settings" class="page">
-    <main class="settings-layout">
-      <!-- 左栏：常规设置 + 热搜榜单 -->
-      <div class="settings-col">
-        <div class="settings-card">
+    <div class="settings-shell">
+      <nav class="settings-nav" id="settings-nav">
+        <button class="settings-nav-item active" data-sec="general">常规</button>
+        <button class="settings-nav-item" data-sec="sources">信源</button>
+        <button class="settings-nav-item" data-sec="ai">智能助手</button>
+        <button class="settings-nav-item" data-sec="voice">语音与翻译</button>
+        <button class="settings-nav-item" data-sec="storage">数据与存储</button>
+        <button class="settings-nav-item" data-sec="network">网络与更新</button>
+      </nav>
+      <div class="settings-content" id="settings-content">
+        <section class="settings-sec" data-sec="general">
+          <h2 class="settings-sec-title">常规</h2>
+          <div class="settings-card">
           <h3>运作机制</h3>
           <label class="set-row">
-            <span>自动刷新</span>
-            <span class="ios-toggle"><input type="checkbox" id="set-auto-refresh" /><span class="toggle-track"></span></span>
+          <span>自动刷新</span>
+          <span class="ios-toggle"><input type="checkbox" id="set-auto-refresh" /><span class="toggle-track"></span></span>
           </label>
           <label class="set-row">
-            <span>启动时自动刷新</span>
-            <span class="ios-toggle"><input type="checkbox" id="set-auto-start" /><span class="toggle-track"></span></span>
+          <span>启动时自动刷新</span>
+          <span class="ios-toggle"><input type="checkbox" id="set-auto-start" /><span class="toggle-track"></span></span>
           </label>
           <label class="set-row">
-            <span>刷新间隔（分钟）</span>
-            <input type="number" id="set-refresh-interval" min="1" max="240" value="30" />
+          <span>刷新间隔（分钟）</span>
+          <input type="number" id="set-refresh-interval" min="1" max="240" value="30" />
           </label>
           <label class="set-row">
-            <span>新闻获取模式</span>
-            <select id="set-fetch-mode">
-              <option value="min">最小性能占用（串行）</option>
-              <option value="balanced">平衡（推荐）</option>
-              <option value="max">最高速度（高并发）</option>
-            </select>
+          <span>新闻获取模式</span>
+          <select id="set-fetch-mode">
+          <option value="min">最小性能占用（串行）</option>
+          <option value="balanced">平衡（推荐）</option>
+          <option value="max">最高速度（高并发）</option>
+          </select>
           </label>
           <p class="set-hint">最小性能占用 = 串行抓取（最省资源）；平衡 = 适中并发 + 条件请求；最高速度 = 高并发 + 条件请求，刷新最快但占用更多资源。</p>
           <label class="set-row">
-            <span>获取近一个月新闻<small class="set-sub">近七天连续无新内容时自动扩展窗口；也可常开直接保留 30 天</small></span>
-            <span class="ios-toggle"><input type="checkbox" id="set-fetch-month" /><span class="toggle-track"></span></span>
+          <span>获取近一个月新闻<small class="set-sub">近七天连续无新内容时自动扩展窗口；也可常开直接保留 30 天</small></span>
+          <span class="ios-toggle"><input type="checkbox" id="set-fetch-month" /><span class="toggle-track"></span></span>
           </label>
-        </div>
+          </div>
 
-        <div class="settings-card">
+          <div class="settings-card">
           <h3>显示与内容</h3>
           <label class="set-row">
-            <span>新闻增量刷新动画</span>
-            <span class="ios-toggle"><input type="checkbox" id="set-animations" /><span class="toggle-track"></span></span>
+          <span>新闻增量刷新动画</span>
+          <span class="ios-toggle"><input type="checkbox" id="set-animations" /><span class="toggle-track"></span></span>
           </label>
           <label class="set-row">
-            <span>日历水波动画</span>
-            <span class="ios-toggle"><input type="checkbox" id="set-calendar-wave" /><span class="toggle-track"></span></span>
+          <span>日历水波动画</span>
+          <span class="ios-toggle"><input type="checkbox" id="set-calendar-wave" /><span class="toggle-track"></span></span>
           </label>
           <label class="set-row">
-            <span>智能正文清理</span>
-            <span class="ios-toggle"><input type="checkbox" id="set-smart-clean" /><span class="toggle-track"></span></span>
+          <span>智能正文清理</span>
+          <span class="ios-toggle"><input type="checkbox" id="set-smart-clean" /><span class="toggle-track"></span></span>
           </label>
           <label class="set-row">
-            <span>正文字号</span>
-            <select id="set-font-size">
-              <option value="s">小</option>
-              <option value="m">中（默认）</option>
-              <option value="l">大</option>
-            </select>
+          <span>正文字号</span>
+          <select id="set-font-size">
+          <option value="s">小</option>
+          <option value="m">中（默认）</option>
+          <option value="l">大</option>
+          </select>
           </label>
           <p class="set-hint">动画开启后会更生动；低性能设备或系统「减弱动态效果」时会自动停用。正文清理若误伤某些信源，可临时关闭。</p>
-        </div>
+          </div>
 
-        <div class="settings-card">
-          <h3>缓存与后台</h3>
-          <label class="set-row">
-            <span>图片缓存策略</span>
-            <select id="set-image-caching">
-              <option value="all">缓存所有新闻图片</option>
-              <option value="favorites">仅收藏的新闻</option>
-              <option value="off">关闭图片缓存</option>
-            </select>
-          </label>
-          <label class="set-row">
-            <span>关闭窗口后后台刷新</span>
-            <span class="ios-toggle"><input type="checkbox" id="set-background-refresh" /><span class="toggle-track"></span></span>
-          </label>
-          <p class="set-hint">开启后台刷新后关闭窗口会缩到托盘继续抓取；关闭则直接退出。图片以 UUID 保存到 data/images/，可离线查看。</p>
-        </div>
-
-        <div class="settings-card">
+          <div class="settings-card">
           <h3>订阅提醒</h3>
           <p class="set-hint">填写关键词（用顿号 / 逗号 / 换行分隔），刷新时命中的<b>新增</b>新闻会弹系统通知。留空则关闭提醒。</p>
           <label class="set-row col">
-            <span>关键词</span>
-            <input type="text" id="set-watchlist" placeholder="例如：降息、芯片出口、台海" />
+          <span>关键词</span>
+          <input type="text" id="set-watchlist" placeholder="例如：降息、芯片出口、台海" />
           </label>
-        </div>
+          </div>
 
-        <div class="settings-card">
+          <div class="settings-card">
           <h3>自动规则</h3>
           <p class="set-hint">命中规则自动执行动作（已读 / 收藏 / 隐藏）。手动收藏或打标签的新闻不会被「隐藏」。</p>
           <div class="rule-add-row">
-            <input type="text" id="rule-pattern" placeholder="正则，如 芯片|半导体" />
-            <select id="rule-field">
-              <option value="title">标题</option>
-              <option value="source">来源</option>
-              <option value="category">分类</option>
-              <option value="region">地区</option>
-              <option value="summary">摘要</option>
-              <option value="all">全部</option>
-            </select>
-            <select id="rule-action">
-              <option value="read">已读</option>
-              <option value="favorite">收藏</option>
-              <option value="hide">隐藏</option>
-            </select>
-            <button id="rule-add" class="btn-primary">添加规则</button>
+          <input type="text" id="rule-pattern" placeholder="正则，如 芯片|半导体" />
+          <select id="rule-field">
+          <option value="title">标题</option>
+          <option value="source">来源</option>
+          <option value="category">分类</option>
+          <option value="region">地区</option>
+          <option value="summary">摘要</option>
+          <option value="all">全部</option>
+          </select>
+          <select id="rule-action">
+          <option value="read">已读</option>
+          <option value="favorite">收藏</option>
+          <option value="hide">隐藏</option>
+          </select>
+          <button id="rule-add" class="btn-primary">添加规则</button>
           </div>
           <div id="rules-list" class="rules-list"></div>
-        </div>
-
-        <div class="settings-card">
-          <h3>智能助手（可选 LLM）</h3>
-          <p class="set-hint">接入 OpenAI 兼容 API 或本地 Ollama，提供标题翻译与每日简报。未启用则不影响任何功能。</p>
-          <label class="set-row">
-            <span>启用</span>
-            <span class="ios-toggle"><input type="checkbox" id="set-llm-enabled" /><span class="toggle-track"></span></span>
-          </label>
-          <label class="set-row">
-            <span>服务商</span>
-            <select id="set-llm-provider">
-              <option value="openai">OpenAI 兼容</option>
-              <option value="ollama">Ollama（本地）</option>
-            </select>
-          </label>
-          <label class="set-row col">
-            <span>API Key（Ollama 可留空）</span>
-            <input type="text" id="set-llm-key" placeholder="sk-..." />
-          </label>
-          <label class="set-row col">
-            <span>接口地址（留空用默认）</span>
-            <input type="text" id="set-llm-base" placeholder="https://api.openai.com/v1 或 http://localhost:11434" />
-          </label>
-          <label class="set-row col">
-            <span>模型（留空用默认）</span>
-            <input type="text" id="set-llm-model" placeholder="gpt-4o-mini 或 qwen2.5" />
-          </label>
-          <label class="set-row">
-            <span>启动时自动生成简报</span>
-            <span class="ios-toggle"><input type="checkbox" id="set-llm-brief-auto" /><span class="toggle-track"></span></span>
-          </label>
-          <div class="set-row cleanup">
-            <button id="brief-btn" class="btn-primary">生成今日简报</button>
           </div>
-        </div>
 
-        <div class="settings-card">
-          <h3>朗读（TTS）</h3>
-          <label class="set-row">
-            <span>语音源</span>
-            <select id="set-tts-provider">
-              <option value="system">系统语音（离线）</option>
-              <option value="cloud">云端语音（需 LLM Key）</option>
-            </select>
-          </label>
-          <label class="set-row col">
-            <span>语音 / 语言</span>
-            <input type="text" id="set-tts-voice" placeholder="系统：zh-CN；云端：alloy" />
-          </label>
-        </div>
+          <div class="settings-card hint-card">
+          <p class="set-hint">所有修改都会即时自动保存 ✓</p>
+          </div>
 
-        <div class="settings-card">
-          <h3>网络代理</h3>
-          <p class="set-hint">部分信源或正文抓取失败时会走 CORS 代理兜底。可填自定义代理前缀（必须以 <code>url=</code> 结尾），留空则用内置代理。</p>
-          <label class="set-row col">
-            <span>代理前缀</span>
-            <input type="text" id="set-proxy-prefix" placeholder="例如：https://your-proxy/raw?url=" />
-          </label>
-        </div>
-
-        <div class="settings-card">
+        </section>
+        <section class="settings-sec hidden" data-sec="sources">
+          <h2 class="settings-sec-title">信源</h2>
+          <div class="settings-card">
           <h3>热搜榜单</h3>
           <p class="set-hint">勾选要在首页展示并抓取的榜单。知乎/微博等平台没有官方免费热搜 API，当前使用公开聚合接口；若长期抓不到，可在 sources.js 中替换 url。</p>
           <div id="settings-hot" class="settings-hot-grid">
-            <label class="ios-toggle-label"><span class="ios-toggle"><input type="checkbox" data-hot="weibo" /><span class="toggle-track"></span></span> 微博热搜</label>
-            <label class="ios-toggle-label"><span class="ios-toggle"><input type="checkbox" data-hot="baidu" /><span class="toggle-track"></span></span> 百度热搜</label>
-            <label class="ios-toggle-label"><span class="ios-toggle"><input type="checkbox" data-hot="zhihu" /><span class="toggle-track"></span></span> 知乎热榜</label>
-            <label class="ios-toggle-label"><span class="ios-toggle"><input type="checkbox" data-hot="intl" /><span class="toggle-track"></span></span> 国际热榜</label>
+          <label class="ios-toggle-label"><span class="ios-toggle"><input type="checkbox" data-hot="weibo" /><span class="toggle-track"></span></span> 微博热搜</label>
+          <label class="ios-toggle-label"><span class="ios-toggle"><input type="checkbox" data-hot="baidu" /><span class="toggle-track"></span></span> 百度热搜</label>
+          <label class="ios-toggle-label"><span class="ios-toggle"><input type="checkbox" data-hot="zhihu" /><span class="toggle-track"></span></span> 知乎热榜</label>
+          <label class="ios-toggle-label"><span class="ios-toggle"><input type="checkbox" data-hot="intl" /><span class="toggle-track"></span></span> 国际热榜</label>
           </div>
           <label class="set-row" style="margin-top:12px">
-            <span>每榜最大显示条数</span>
-            <input type="number" id="set-hot-maxitems" min="5" max="100" value="30" />
+          <span>每榜最大显示条数</span>
+          <input type="number" id="set-hot-maxitems" min="5" max="100" value="30" />
           </label>
-        </div>
-
-        <!-- 地图 API：当前地图模块未启用，隐藏该卡片但保留设置字段 -->
-        <div class="settings-card hidden" id="geo-settings-card">
-          <h3>地图 API（合规要求）</h3>
-          <p class="set-hint">地图使用合规底图，请在下方填入申请的 Key；未填则地图页不可用。</p>
-          <label class="set-row">
-            <span>服务商</span>
-            <select id="set-geo-provider">
-              <option value="tencent">腾讯地图</option>
-              <option value="amap">高德地图</option>
-              <option value="tianditu">天地图</option>
-            </select>
-          </label>
-          <label class="set-row col">
-            <span>API Key</span>
-            <input type="text" id="set-geo-key" placeholder="在此粘贴你的 Key" />
-          </label>
-          <label class="set-row col">
-            <span>地图样式 ID（可选）</span>
-            <input type="text" id="set-geo-style" placeholder="在控制台创建的个性化样式 ID" />
-          </label>
-        </div>
-      </div>
-
-      <!-- 右栏：更新 + 信源管理 + 数据与缓存 -->
-      <div class="settings-col">
-        <!-- 更新（独立板块，拉宽放在右栏以获得更舒展的空间） -->
-        <div class="settings-card update-card">
-          <h3>更新</h3>
-          <p class="set-hint">选择更新检查线路。默认首选 GitHub；国内网络访问不畅时可切换到备用 Gitee。</p>
-          <label class="set-row update-line-row">
-            <span>更新线路</span>
-            <div class="line-toggle" id="update-line-toggle" role="switch" aria-checked="true" tabindex="0" aria-label="更新线路：首选 GitHub（默认）/ 备用 Gitee">
-              <span class="line-opt line-opt-left">首选</span>
-              <span class="line-opt line-opt-right">备用</span>
-              <span class="line-knob"></span>
-            </div>
-          </label>
-          <p class="set-hint">首选 = GitHub · 备用 = Gitee。线路仅决定优先访问哪个源，失败会自动回退到另一个，无需填写任何链接。</p>
-          <div class="set-row cleanup update-actions">
-            <button id="check-update-btn" class="btn-primary">检查更新</button>
-            <span class="update-status" id="update-status"></span>
-            <div id="update-bar-wrap" class="update-bar-wrap hidden">
-              <div class="update-bar-track"><div id="update-bar-fill" class="update-bar-fill"></div></div>
-              <span id="update-bar-pct" class="update-bar-pct">0%</span>
-            </div>
           </div>
-        </div>
 
-        <div class="settings-card source-manage-settings">
+          <div class="settings-card source-manage-settings">
           <div class="set-card-head">
-            <h3>信源管理</h3>
-            <span id="settings-sources-count" class="count">0 个</span>
+          <h3>信源管理</h3>
+          <span id="settings-sources-count" class="count">0 个</span>
           </div>
           <p class="set-hint">选择要抓取的信源，取消勾选将跳过该源。支持搜索与批量开关。</p>
           <div class="settings-sources-toolbar">
-            <div class="search-main mini">
-              <span class="search-icon">🔍</span>
-              <input type="text" id="set-sources-search" placeholder="搜索信源名称…" />
-            </div>
-            <button id="set-sources-enable" class="btn-ghost">批量启用</button>
-            <button id="set-sources-disable" class="btn-ghost">批量禁用</button>
+          <div class="search-main mini">
+          <span class="search-icon">🔍</span>
+          <input type="text" id="set-sources-search" placeholder="搜索信源名称…" />
+          </div>
+          <button id="set-sources-enable" class="btn-ghost">批量启用</button>
+          <button id="set-sources-disable" class="btn-ghost">批量禁用</button>
           </div>
           <div id="settings-sources" class="settings-sources-list"></div>
-        </div>
+          </div>
 
-        <div class="settings-card">
+          <div class="settings-card">
+          <h3>RSSHub</h3>
+          <p class="set-hint">已内置少量 RSSHub 路由源（知乎/B站/GitHub/HN/V2EX，P2）。可自建实例，通过「发布者 → 添加信源」填自建实例的 RSS 地址。</p>
+          <label class="set-row col">
+          <span>实例地址</span>
+          <input type="text" id="set-rsshub-base" placeholder="https://rsshub.app" />
+          </label>
+          </div>
+
+        </section>
+        <section class="settings-sec hidden" data-sec="ai">
+          <h2 class="settings-sec-title">智能助手</h2>
+          <div class="settings-card">
+          <h3>智能助手（可选 LLM）</h3>
+          <p class="set-hint">接入 OpenAI 兼容 API 或本地 Ollama，提供标题翻译与每日简报。未启用则不影响任何功能。</p>
+          <label class="set-row">
+          <span>启用</span>
+          <span class="ios-toggle"><input type="checkbox" id="set-llm-enabled" /><span class="toggle-track"></span></span>
+          </label>
+          <label class="set-row">
+          <span>服务商</span>
+          <select id="set-llm-provider">
+          <option value="openai">OpenAI 兼容</option>
+          <option value="ollama">Ollama（本地）</option>
+          </select>
+          </label>
+          <label class="set-row col">
+          <span>API Key（Ollama 可留空）</span>
+          <input type="text" id="set-llm-key" placeholder="sk-..." />
+          </label>
+          <label class="set-row col">
+          <span>接口地址（留空用默认）</span>
+          <input type="text" id="set-llm-base" placeholder="https://api.openai.com/v1 或 http://localhost:11434" />
+          </label>
+          <label class="set-row col">
+          <span>模型（留空用默认）</span>
+          <input type="text" id="set-llm-model" placeholder="gpt-4o-mini 或 qwen2.5" />
+          </label>
+          <label class="set-row">
+          <span>启动时自动生成简报</span>
+          <span class="ios-toggle"><input type="checkbox" id="set-llm-brief-auto" /><span class="toggle-track"></span></span>
+          </label>
+          <div class="set-row cleanup">
+          <button id="brief-btn" class="btn-primary">生成今日简报</button>
+          </div>
+          </div>
+
+        </section>
+        <section class="settings-sec hidden" data-sec="voice">
+          <h2 class="settings-sec-title">语音与翻译</h2>
+          <div class="settings-card">
+          <h3>朗读（TTS）</h3>
+          <label class="set-row">
+          <span>语音源</span>
+          <select id="set-tts-provider">
+          <option value="edge">Edge 语音（免费，推荐）</option>
+          <option value="system">系统语音（离线）</option>
+          <option value="cloud">云端语音（需 OpenAI Key）</option>
+          </select>
+          </label>
+          <label class="set-row col">
+          <span>音色<small class="set-sub">自动 = 按文章语言选择对应音色（中/英/日/韩等）</small></span>
+          <select id="set-tts-voice">
+          <option value="auto">自动（按文章语言）</option>
+          <option value="zh-CN-XiaoxiaoNeural">中文 · 晓晓（女）</option>
+          <option value="zh-CN-YunxiNeural">中文 · 云希（男）</option>
+          <option value="zh-CN-XiaoyiNeural">中文 · 晓伊（女）</option>
+          <option value="en-US-AriaNeural">英文 · Aria（女）</option>
+          <option value="en-US-GuyNeural">英文 · Guy（男）</option>
+          <option value="ja-JP-NanamiNeural">日文 · Nanami（女）</option>
+          <option value="ko-KR-SunHiNeural">韩文 · SunHi（女）</option>
+          <option value="fr-FR-DeniseNeural">法文 · Denise（女）</option>
+          <option value="de-DE-KatjaNeural">德文 · Katja（女）</option>
+          </select>
+          </label>
+          <div class="piper-box">
+            <div class="piper-head">
+              <span class="piper-badge" id="set-piper-status">检测中…</span>
+              <button id="piper-open-dir" class="btn-ghost sm">打开目录</button>
+            </div>
+            <ol class="piper-steps">
+              <li>下载 Piper 运行包（Windows）与中文模型文件</li>
+              <li>解压到上面的目录，使 <code>piper.exe</code> 与 <code>*.onnx</code> 位于同一层</li>
+              <li>点「重新检测」，状态变为「已安装」即生效</li>
+            </ol>
+            <div class="piper-links">
+              <a href="#" data-url="https://github.com/rhasspy/piper/releases">Piper 运行包</a>
+              <a href="#" data-url="https://huggingface.co/rhasspy/piper-voices/tree/main/zh/zh_CN">中文模型</a>
+              <button id="piper-recheck" class="btn-ghost sm">重新检测</button>
+            </div>
+          </div>
+          </div>
+
+          <div class="settings-card">
+          <h3>翻译</h3>
+          <p class="set-hint">译文优先使用内置专业术语表的标准译法（航天 / 经济金融 / 科技 / 政治外交），命中术语时翻译质量更稳定。</p>
+          <label class="set-row">
+          <span>术语严格模式<small class="set-sub">命中的术语强制使用标准译法；如译文有偏差会自动二次修正</small></span>
+          <span class="ios-toggle"><input type="checkbox" id="set-translate-strict" /><span class="toggle-track"></span></span>
+          </label>
+          <label class="set-row col">
+          <span>术语库</span>
+          <input type="text" id="set-glossary-info" readonly value="内置基础词表" />
+          </label>
+          </div>
+
+        </section>
+        <section class="settings-sec hidden" data-sec="storage">
+          <h2 class="settings-sec-title">数据与存储</h2>
+          <div class="settings-card">
+          <h3>缓存与后台</h3>
+          <label class="set-row">
+          <span>图片缓存策略</span>
+          <select id="set-image-caching">
+          <option value="all">缓存所有新闻图片</option>
+          <option value="favorites">仅收藏的新闻</option>
+          <option value="off">关闭图片缓存</option>
+          </select>
+          </label>
+          <label class="set-row">
+          <span>关闭窗口后后台刷新</span>
+          <span class="ios-toggle"><input type="checkbox" id="set-background-refresh" /><span class="toggle-track"></span></span>
+          </label>
+          <p class="set-hint">开启后台刷新后关闭窗口会缩到托盘继续抓取；关闭则直接退出。图片以 UUID 保存到 data/images/，可离线查看。</p>
+          </div>
+
+          <div class="settings-card">
           <h3>数据与缓存</h3>
           <label class="set-row col">
-            <span>数据根目录（留空 = 程序目录 data/；修改后重启生效）</span>
-            <input type="text" id="set-datadir" placeholder="留空 = 程序目录下的 data/" />
+          <span>数据根目录（留空 = 程序目录 data/；修改后重启生效）</span>
+          <input type="text" id="set-datadir" placeholder="留空 = 程序目录下的 data/" />
           </label>
           <p class="set-hint">当前版本：<span id="set-current-version">—</span> · 更新线路请在上方「更新」板块选择（GitHub 首选 / Gitee 备用）。</p>
           <p class="set-hint">当前：<span id="set-current-datadir">—</span></p>
           <div class="cache-stats">
-            <div class="cache-stat"><span class="cache-stat-label">图片缓存</span><span id="stat-image-size" class="cache-stat-val">—</span></div>
-            <div class="cache-stat"><span class="cache-stat-label">新闻缓存</span><span id="stat-news-size" class="cache-stat-val">—</span></div>
-            <div class="cache-stat"><span class="cache-stat-label">图片文件</span><span id="stat-image-files" class="cache-stat-val">—</span></div>
+          <div class="cache-stat"><span class="cache-stat-label">图片缓存</span><span id="stat-image-size" class="cache-stat-val">—</span></div>
+          <div class="cache-stat"><span class="cache-stat-label">新闻缓存</span><span id="stat-news-size" class="cache-stat-val">—</span></div>
+          <div class="cache-stat"><span class="cache-stat-label">图片文件</span><span id="stat-image-files" class="cache-stat-val">—</span></div>
           </div>
           <div class="set-row cleanup">
-            <label>清理日期 <input type="date" id="clear-date" /></label>
-            <button id="clear-by-date" class="btn-ghost">按日期</button>
-            <button id="clear-images" class="btn-ghost">清图片</button>
-            <button id="clear-news" class="btn-danger">清新闻缓存</button>
-            <button id="clear-all" class="btn-danger">清空全部</button>
-            <button id="refresh-stats" class="btn-ghost">刷新统计</button>
+          <label>清理日期 <input type="date" id="clear-date" /></label>
+          <button id="clear-by-date" class="btn-ghost">按日期</button>
+          <button id="clear-images" class="btn-ghost">清图片</button>
+          <button id="clear-news" class="btn-danger">清新闻缓存</button>
+          <button id="clear-translate" class="btn-ghost">清译文缓存</button>
+          <button id="clear-all" class="btn-danger">清空全部</button>
+          <button id="refresh-stats" class="btn-ghost">刷新统计</button>
           </div>
           <div class="set-row cleanup">
-            <button id="opml-export-btn" class="btn-ghost">导出 OPML</button>
-            <button id="opml-import-btn" class="btn-ghost">导入 OPML</button>
-            <button id="backup-btn" class="btn-ghost">备份数据</button>
-            <button id="restore-btn" class="btn-ghost">恢复数据</button>
+          <button id="opml-export-btn" class="btn-ghost">导出 OPML</button>
+          <button id="opml-import-btn" class="btn-ghost">导入 OPML</button>
+          <button id="backup-btn" class="btn-ghost">备份数据</button>
+          <button id="restore-btn" class="btn-ghost">恢复数据</button>
           </div>
           <div class="set-row cleanup">
-            <button id="clear-downloads-btn" class="btn-ghost">清下载文档</button>
-            <span id="downloads-stats" class="verify-result"></span>
+          <button id="clear-downloads-btn" class="btn-ghost">清下载文档</button>
+          <span id="downloads-stats" class="verify-result"></span>
           </div>
           <p id="cache-clear-result" class="verify-result"></p>
           <p id="clear-result" class="verify-result"></p>
-        </div>
+          </div>
 
-        <div class="settings-card">
+          <div class="settings-card">
           <h3>Fever API（只读）</h3>
           <p class="set-hint">开启后本地起只读 Fever 服务，可用 Fluent Reader 等第三方客户端同步阅读（仅本机 127.0.0.1 访问）。切换后即时生效。</p>
           <label class="set-row">
-            <span>启用</span>
-            <span class="ios-toggle"><input type="checkbox" id="set-fever-enabled" /><span class="toggle-track"></span></span>
+          <span>启用</span>
+          <span class="ios-toggle"><input type="checkbox" id="set-fever-enabled" /><span class="toggle-track"></span></span>
           </label>
-        </div>
+          </div>
 
-        <div class="settings-card">
-          <h3>RSSHub</h3>
-          <p class="set-hint">已内置少量 RSSHub 路由源（知乎/B站/GitHub/HN/V2EX，P2）。可自建实例，通过「发布者 → 添加信源」填自建实例的 RSS 地址。</p>
+        </section>
+        <section class="settings-sec hidden" data-sec="network">
+          <h2 class="settings-sec-title">网络与更新</h2>
+          <div class="settings-card">
+          <h3>网络代理</h3>
+          <p class="set-hint">部分信源或正文抓取失败时会走 CORS 代理兜底。可填自定义代理前缀（必须以 <code>url=</code> 结尾），留空则用内置代理。</p>
           <label class="set-row col">
-            <span>实例地址</span>
-            <input type="text" id="set-rsshub-base" placeholder="https://rsshub.app" />
+          <span>代理前缀</span>
+          <input type="text" id="set-proxy-prefix" placeholder="例如：https://your-proxy/raw?url=" />
           </label>
-        </div>
-      </div>
+          </div>
 
-      <div class="settings-col wide">
-        <div class="settings-card hint-card">
-          <p class="set-hint">所有修改都会即时自动保存 ✓</p>
-        </div>
+          <div class="settings-card update-card">
+          <h3>更新</h3>
+          <p class="set-hint">选择更新检查线路。默认首选 GitHub；国内网络访问不畅时可切换到备用 Gitee。</p>
+          <label class="set-row update-line-row">
+          <span>更新线路</span>
+          <div class="line-toggle" id="update-line-toggle" role="switch" aria-checked="true" tabindex="0" aria-label="更新线路：首选 GitHub（默认）/ 备用 Gitee">
+          <span class="line-opt line-opt-left">首选</span>
+          <span class="line-opt line-opt-right">备用</span>
+          <span class="line-knob"></span>
+          </div>
+          </label>
+          <p class="set-hint">首选 = GitHub · 备用 = Gitee。线路仅决定优先访问哪个源，失败会自动回退到另一个，无需填写任何链接。</p>
+          <div class="set-row cleanup update-actions">
+          <button id="check-update-btn" class="btn-primary">检查更新</button>
+          <span class="update-status" id="update-status"></span>
+          <div id="update-bar-wrap" class="update-bar-wrap hidden">
+          <div class="update-bar-track"><div id="update-bar-fill" class="update-bar-fill"></div></div>
+          <span id="update-bar-pct" class="update-bar-pct">0%</span>
+          </div>
+          </div>
+          </div>
+
+        </section>
       </div>
-    </main>
+    </div>
   </div>
 
   <!-- 日历波浪裁剪（objectBoundingBox，0..1 坐标） -->
@@ -609,6 +733,29 @@
   <footer class="footer">
     <span>数据来自公开 RSS / 官方发布 / 热搜接口，仅供个人阅读。</span>
   </footer>
+
+  <!-- 全局朗读播放条 -->
+  <div id="tts-bar" class="tts-bar hidden">
+    <div class="tts-caption">
+      <div id="tts-caption-src" class="tts-caption-src"></div>
+      <div id="tts-caption-dst" class="tts-caption-dst hidden"></div>
+    </div>
+    <div class="tts-bar-controls">
+      <button id="tts-prev" class="tts-btn" title="上一句">⏮</button>
+      <button id="tts-toggle" class="tts-btn tts-btn-play" title="播放 / 暂停">⏸</button>
+      <button id="tts-next" class="tts-btn" title="下一句">⏭</button>
+      <select id="tts-rate" class="tts-rate" title="倍速">
+        <option value="0.75">0.75x</option>
+        <option value="1" selected>1.0x</option>
+        <option value="1.25">1.25x</option>
+        <option value="1.5">1.5x</option>
+        <option value="2">2.0x</option>
+      </select>
+      <button id="tts-caption-toggle" class="tts-btn" title="双语字幕">双语</button>
+      <button id="tts-collapse" class="tts-btn" title="收起">⌄</button>
+      <button id="tts-close" class="tts-btn" title="关闭朗读">✕</button>
+    </div>
+  </div>
 
   <!-- 文章详情弹窗 -->
   <div id="article-modal" class="modal hidden">
@@ -634,8 +781,13 @@
         <div id="modal-tags" class="modal-tags"></div>
         <div class="modal-actions">
           <button id="modal-favorite" class="btn-secondary">☆ 收藏</button>
-          <button id="modal-translate" class="btn-secondary">翻译</button>
+          <div class="seg-tabs trans-tabs" id="modal-trans-tabs">
+            <button class="seg-btn active" data-tview="original">原文</button>
+            <button class="seg-btn" data-tview="translated">译文</button>
+            <button class="seg-btn" data-tview="dual">对照</button>
+          </div>
           <button id="modal-speak" class="btn-secondary">朗读</button>
+          <button id="modal-geo" class="btn-secondary" title="识别这条新闻的事发地">定位</button>
           <button id="modal-stop-speak" class="btn-secondary">停止</button>
           <button id="modal-immersive" class="btn-secondary">沉浸</button>
           <button id="modal-open-external" class="btn-primary">用浏览器打开原文</button>
@@ -757,6 +909,10 @@
   <script src="assets/feedparser.js"></script>
   <script src="assets/datalayer.js"></script>
   <script src="assets/store.js"></script>
+  <script src="assets/glossary.js"></script>
+  <script src="assets/geo-data.js"></script>
+  <script src="assets/geo.js"></script>
+  <script src="assets/geo-map.js"></script>
   <script src="assets/app.js"></script>
   <script src="assets/chart.umd.min.js"></script>
 

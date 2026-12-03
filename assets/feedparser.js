@@ -106,6 +106,7 @@
 
   // 站点特定的正文容器选择器（域名 -> 选择器数组）
   const SITE_SELECTORS = {
+    'hollywoodreporter.com': ['.a-content', '[itemprop="articleBody"]', 'article .content', '#article-body', '.article-body', 'article'],
     'france24.com': ['article .article__body', 'article', '[class*="article-body"]', '[class*="article__body"]', '.main-content'],
     'japantimes.co.jp': ['.article-body', 'article'],
     'variety.com': ['[itemprop="articleBody"]', '.article__body', '#article-body', 'article'],
@@ -275,7 +276,7 @@
       '[itemprop="articleBody"]',
       '.article-body', '.article__body', '.article-content', '.article-text',
       '.post-content', '.entry-content', '.content-body', '.story-body',
-      '.main-content', '#article-body', '#main-content', '.body-content'
+      '.a-content', '.main-content', '#article-body', '#main-content', '.body-content'
     ];
 
     // 2/3) 打分选正文容器：站点特定选择器优先（避免被含导航/相关新闻的大容器压过），

@@ -1,15 +1,15 @@
 {
-  "version": "1.1.9",
+  "version": "1.2.0",
   "minVersion": "1.0.0",
-  "releaseNotes": "v1.1.9 更新日志\n\n【重要修复】\n· 收藏与「重点关注发布者」重启后丢失：用户数据改为存于系统用户目录（与程序目录解耦），换解压目录或升级不再丢失；写入改为「临时文件 + 原子重命名」并保留 .bak 备份，主文件损坏可自动恢复；保存失败会明确提示，不再静默失败。\n· 修复部分站点正文抓取失败（TASS / NASA APOD / ECB 等）：修正正文容器打分逻辑，站点选择器按优先级生效。\n· 修复 PDF「下载并内嵌」显示 forbidden。\n\n【新增功能】\n· 重点关注信源：发布者卡片一键关注，新闻页置顶展示、粉色边框区分；收藏页新增「新闻收藏 / 重点关注发布者」子页切换。\n· 新闻页新增「置顶收藏 / 置顶关注」开关，可随时关闭。\n· 信源自定义标签与付费标记：内置分类不可删除，用户标签可增删。\n· 在线 PDF 支持「下载并内嵌」本地阅读，下载文档纳入缓存清理范围。\n· 可选 LLM 智能助手：标题翻译、每日简报，支持 OpenAI 兼容接口与本地 Ollama。\n\n【体验优化】\n· 正文排版智能优化：图片间距、图注去重、参考文献样式、来源信息卡。\n· 收藏卡片不再因已读而淡化；普通新闻仅本轮浏览过才淡化。\n· 修复开启置顶后日期分组错乱的问题。\n· 文章弹窗底部工具栏改为常驻，可收起为悬浮按钮。",
+  "releaseNotes": "v1.2.0（P0 阶段）\n\n【新增：事件发生地】\n· 新增「地图」页：以国家矩阵展示新闻事件的发生地，色块深浅代表事件数量\n· 识别链：标题 → 摘要/正文首段 → URL；明确不使用「发布者所在地」\n· 置信度标注（高 / 中 / 低），支持逐条「改事发地」人工纠正\n· 时间范围：今日 / 近 7 天 / 近 30 天，可随时切换\n· 识别结果按天缓存，7 天自动过期；纳入「清空全部缓存」范围\n· 内置 150+ 国家、120+ 城市地名词典（含中英文别名）\n\n【说明】\n· 本版本为 P0 阶段，采用国家矩阵（不绘制国界）\n· 真实轮廓地图与 AI 识别模式将在后续版本提供",
   "electronVersion": "31.3",
   "asar": {
-    "url": "https://github.com/NGstar315/PrivateNewsCenter/releases/download/v1.1.9/app.asar",
-    "mirror": "https://gitee.com/NGstar/PrivateNewsCenter/releases/download/v1.1.9/app.asar"
+    "url": "https://github.com/NGstar315/PrivateNewsCenter/releases/download/v1.2.0/app.asar",
+    "mirror": "https://gitee.com/NGstar/PrivateNewsCenter/releases/download/v1.2.0/app.asar"
   },
   "installer": {
-    "url": "https://github.com/NGstar315/PrivateNewsCenter/releases/download/v1.1.9/PrivateNewsCenter-Setup-1.1.9.exe",
-    "mirror": "https://gitee.com/NGstar/PrivateNewsCenter/releases/download/v1.1.9/PrivateNewsCenter-Setup-1.1.9.exe"
+    "url": "https://github.com/NGstar315/PrivateNewsCenter/releases/download/v1.2.0/PrivateNewsCenter-Setup-1.2.0.exe",
+    "mirror": "https://gitee.com/NGstar/PrivateNewsCenter/releases/download/v1.2.0/PrivateNewsCenter-Setup-1.2.0.exe"
   },
   "mandatory": false
 }

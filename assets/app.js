@@ -36,6 +36,26 @@
     vizRange: 'all',
     page: 'news',
     favTab: 'news',         // 收藏页子页：news（新闻收藏）/ watch（重点关注发布者）
+    geoRange: 7,            // 事件地图时间范围（天）
+    geoMode: 'world',       // 事件地图形态：world（离线轮廓）/ matrix（矩阵）
+    geoSource: 'rule',      // 识别来源：rule（零 AI）/ ai（LLM 补盲或全量）
+    geoColorBy: 'heat',     // 着色维度：heat（热度）/ type（事件类型）
+    geoDay: '',             // 时间轴选中的单日（YYYY-MM-DD），空=全部
+    geoType: '',            // 事件类型筛选（conflict / disaster / ...），空=全部
+    geoCity: '',            // 当前地区下的城市筛选，空=全部城市
+    translation: {          // 全文翻译状态
+      key: '',              // 缓存键（链接哈希）
+      view: 'original',     // original | translated | dual
+      status: 'idle',       // idle | loading | done | error
+      progress: 0,
+      segments: [],         // [{ src, dst }]
+      originalHtml: null    // 原文快照，用于恢复
+    },
+    geoAgg: null,           // 最近一次聚合结果
+    geoSelected: null,      // 当前选中的国家 bucket
+    mapListTab: 'unlocated',// 右侧列表：unlocated（未定位）/ region（当前地区）
+    mapListMode: 'list',    // 右侧列表形态：list（紧凑行）/ cards（卡片）
+    mapPin: true,           // 右侧列表置顶开关（收藏 > 重点关注）
     renderLimit: 60
   };
 
@@ -237,6 +257,513 @@
   }
 
   // ---------- 页面切换 ----------
+  // ---------- 事件地图：AI 识别（P1） ----------
+  function geoAiReady() {
+    const l = settings.llm || {};
+    return !!(l.enabled && l.apiKey);
+  }
+
+  function parseGeoJsonArray(text) {
+    if (!text) return [];
+    const m = String(text).match(/\[[\s\S]*\]/);
+    if (!m) return [];
+    try {
+      const v = JSON.parse(m[0]);
+      return Array.isArray(v) ? v : [];
+    } catch (_) { return []; }
+  }
+
+  async function aiIdentifyItems(items) {
+    if (!items.length) return {};
+    const llm = settings.llm || {};
+    // 非桌面版或旧内核：无后台任务能力时直接跳过（不阻塞地图渲染）
+    if (!window.electronAPI || !window.electronAPI.geoAiStart) return {};
+
+    showMapProgress(true, items.length);
+    try {
+      const r = await window.electronAPI.geoAiStart({
+        items: items.map(it => ({
+          k: Store.dedupeKey(it),
+          t: String(it.title || '').slice(0, 160),
+          s: Geo.stripHtml(it.summary || it.content || '').slice(0, 100)
+        })),
+        provider: llm.provider,
+        apiKey: llm.apiKey,
+        baseUrl: llm.baseUrl,
+        model: llm.model
+      });
+      if (!r || !r.ok) {
+        showToast('AI 识别失败：' + ((r && r.reason) || '未知错误'));
+        return {};
+      }
+      if (r.cancelled) showToast('识别已取消，已完成部分已保存');
+      else showToast('AI 识别完成：' + (r.task ? r.task.ok : 0) + ' 条成功' +
+        (r.task && r.task.fail ? '，' + r.task.fail + ' 条未识别' : ''));
+      return r.results || {};
+    } catch (e) {
+      showToast('AI 识别失败：' + (e && e.message));
+      return {};
+    } finally {
+      showMapProgress(false);
+    }
+  }
+
+  function showMapProgress(show, total) {
+    const box = el('map-progress');
+    if (!box) return;
+    box.classList.toggle('hidden', !show);
+    if (!show) return;
+    const fill = el('map-progress-fill');
+    const text = el('map-progress-text');
+    if (fill) fill.style.width = '0%';
+    if (text) text.textContent = '准备识别 ' + total + ' 条…';
+  }
+
+  function updateMapProgress(d) {
+    const box = el('map-progress');
+    if (!box || !d) return;
+    box.classList.remove('hidden');
+    const pct = d.total ? Math.round((d.done / d.total) * 100) : 0;
+    const fill = el('map-progress-fill');
+    const text = el('map-progress-text');
+    if (fill) fill.style.width = pct + '%';
+    if (text) {
+      text.textContent = 'AI 识别中 ' + d.done + '/' + d.total +
+        '（成功 ' + d.ok + (d.fail ? '，失败 ' + d.fail : '') + '）' + (pct >= 100 ? ' · 完成' : '');
+    }
+  }
+
+  async function restoreGeoAiProgress() {
+    if (!window.electronAPI || !window.electronAPI.geoAiStatus) return;
+    try {
+      const r = await window.electronAPI.geoAiStatus();
+      if (r && r.task && r.task.running) updateMapProgress(r.task);
+    } catch (_) { /* ignore */ }
+  }
+
+  function syncGeoSourceTabs() {
+    const tabs = el('map-source-tabs');
+    if (!tabs) return;
+    const src = state.geoSource || 'rule';
+    tabs.querySelectorAll('.seg-btn').forEach(b => {
+      b.classList.toggle('active', b.dataset.source === src);
+    });
+  }
+
+  // ---------- 事件地图（P0：国家矩阵模式） ----------
+  let geoRendering = false;
+
+  async function renderGeoMap() {
+    const matrix = el('geo-matrix');
+    if (!matrix || !window.Geo) return;
+    if (geoRendering) return;
+    geoRendering = true;
+    try {
+      await Store.pruneGeoCache(Math.max(7, (state.geoRange || 7) + 3));
+
+      const days = state.geoRange || 7;
+      const cutoff = Date.now() - days * 86400000;
+      const rangeList = state.news.filter(it => (it.timestamp || 0) >= cutoff);
+      let list = rangeList;
+      if (state.geoDay) {
+        list = list.filter(it => Store.geoDateKey(it.timestamp) === state.geoDay);
+      }
+      if (state.geoType) {
+        list = list.filter(it => {
+          const t = Geo.classifyEvent(it);
+          return !!(t && t.id === state.geoType);
+        });
+      }
+
+      // 各类型数量（用范围数据统计，不随筛选变化），用于标签内的占比条
+      const typeCounts = {};
+      for (const it of rangeList) {
+        const t = Geo.classifyEvent(it);
+        if (t) typeCounts[t.id] = (typeCounts[t.id] || 0) + 1;
+      }
+
+      const source = state.geoSource || settings.geoSource || 'rule';
+      syncGeoSourceTabs();
+      // 缓存保留天数跟随地图时间范围，避免 30 天视图中 AI 结果被 7 天清理规则丢掉
+      const keepDays = Math.max(7, (state.geoRange || 7) + 3);
+      const ruleCache = await Store.loadGeoCache(keepDays, 'rule');
+      const aiCacheAll = await Store.loadGeoCache(keepDays, 'ai');
+      const results = {};
+      const missing = [];
+      for (const it of list) {
+        const key = Store.dedupeKey(it);
+        it.__geoKey = key;
+        const manual = (settings.geoCorrections || {})[key];
+        if (manual) { results[key] = { iso2: manual, confidence: 'manual', by: 'manual' }; continue; }
+        // AI 识别结果优先复用：持久化在 geo_ai_* 缓存里，重启后依然生效且不产生新调用
+        if (aiCacheAll[key] && aiCacheAll[key].iso2) { results[key] = aiCacheAll[key]; continue; }
+        if (ruleCache[key] && ruleCache[key].iso2) { results[key] = ruleCache[key]; continue; }
+        missing.push(it);
+      }
+
+      if (missing.length) {
+        const byDate = {};
+        const BATCH = 150;
+        for (let i = 0; i < missing.length; i += BATCH) {
+          const slice = missing.slice(i, i + BATCH);
+          setMapProgress('正在识别事发地… ' + Math.min(i + BATCH, missing.length) + ' / ' + missing.length);
+          // 让出主线程，避免长任务造成界面卡顿
+          await new Promise(r => setTimeout(r, 0));
+          for (const it of slice) {
+            const r = Geo.detect(it);
+            results[it.__geoKey] = r;
+            if (r.iso2) {
+              const dk = Store.geoDateKey(it.timestamp);
+              if (!byDate[dk]) byDate[dk] = {};
+              byDate[dk][it.__geoKey] = r;
+            }
+          }
+        }
+        for (const dk of Object.keys(byDate)) await Store.saveGeoCache(dk, byDate[dk], 'rule');
+      }
+
+      // AI 补盲 / 全量（仅 source=ai 且已配置 LLM；失败自动回落规则结果）
+      if (source === 'ai' && geoAiReady()) {
+        const aiCache = aiCacheAll;
+        const full = (settings.geoAi && settings.geoAi.mode) === 'full';
+        const needAi = [];
+        for (const it of list) {
+          const key = it.__geoKey;
+          if (!key) continue;
+          const cached = aiCache[key];
+          if (cached && cached.iso2) { results[key] = cached; continue; }
+          const r = results[key];
+          const low = !r || !r.iso2 || r.confidence === 'low' || r.confidence === 'none';
+          if (full || low) needAi.push(it);
+        }
+        if (needAi.length) {
+          setMapProgress('AI 正在识别 ' + needAi.length + ' 条…');
+          const aiRes = await aiIdentifyItems(needAi);
+          const byDate = {};
+          for (const k of Object.keys(aiRes)) {
+            results[k] = aiRes[k];
+            const hit = needAi.find(x => x.__geoKey === k);
+            if (hit) {
+              const dk = Store.geoDateKey(hit.timestamp);
+              if (!byDate[dk]) byDate[dk] = {};
+              byDate[dk][k] = aiRes[k];
+            }
+          }
+          for (const dk of Object.keys(byDate)) await Store.saveGeoCache(dk, byDate[dk], 'ai');
+        }
+      }
+
+      const agg = Geo.aggregate(list, results);
+      state.geoAgg = agg;
+      el('map-count').textContent = agg.total + ' 条';
+
+      // 着色维度：type 模式给每个国家算主导类型色
+      const colorBy = state.geoColorBy || 'heat';
+      for (const b of agg.byCountry.values()) {
+        b.displayColor = (colorBy === 'type' && b.dominantType) ? hexA(b.dominantType.color, 0.55) : '';
+      }
+
+      renderMapLegend(typeCounts);
+
+      if (state.geoMode === 'world') {
+        await renderWorldMode(agg);
+      } else {
+        const worldEl = el('geo-world');
+        if (worldEl) worldEl.classList.add('hidden');
+        matrix.classList.remove('hidden');
+        Geo.renderMatrix(matrix, agg, { onSelect: selectCountry });
+      }
+
+      renderMapSide();
+    } catch (e) {
+      setMapProgress('识别失败：' + ((e && e.message) || '未知错误'));
+    } finally {
+      geoRendering = false;
+    }
+  }
+
+  // ---------- 世界轮廓模式（P1，离线 Natural Earth 50m） ----------
+  let worldMap = null;
+  let worldGeoPromise = null;
+
+  function loadWorldGeo() {
+    if (window.__WORLD_GEO__) return Promise.resolve(window.__WORLD_GEO__);
+    if (worldGeoPromise) return worldGeoPromise;
+    worldGeoPromise = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = 'assets/geo/world-50m.js';
+      s.onload = () => resolve(window.__WORLD_GEO__);
+      s.onerror = () => reject(new Error('world geo load failed'));
+      document.head.appendChild(s);
+    });
+    return worldGeoPromise;
+  }
+
+  async function renderWorldMode(agg) {
+    const worldEl = el('geo-world');
+    const matrixEl = el('geo-matrix');
+    if (!worldEl || !window.createWorldMap) return;
+    matrixEl.classList.add('hidden');
+    worldEl.classList.remove('hidden');
+
+    let fc = null;
+    try { fc = await loadWorldGeo(); } catch (_) { fc = null; }
+    if (!fc) {
+      worldEl.innerHTML = '<div class="placeholder">世界轮廓数据加载失败（assets/geo/world-50m.js）</div>';
+      return;
+    }
+
+    if (!worldMap) {
+      worldMap = window.createWorldMap(worldEl, {
+        onSelect: function (iso2) { selectCountryIso(iso2); }
+      });
+      worldMap.setData(fc);
+    }
+
+    const counts = {};
+    for (const [iso2, b] of agg.byCountry) {
+      counts[iso2] = { level: b.level, count: b.count, color: b.displayColor || '' };
+    }
+    worldMap.setCounts(counts);
+  }
+
+  function hexA(hex, alpha) {
+    const h = String(hex || '').replace('#', '');
+    if (h.length !== 6) return hex || '';
+    const r = parseInt(h.slice(0, 2), 16);
+    const g = parseInt(h.slice(2, 4), 16);
+    const b = parseInt(h.slice(4, 6), 16);
+    return 'rgba(' + r + ',' + g + ',' + b + ',' + alpha + ')';
+  }
+
+  function renderMapLegend(typeCounts) {
+    const box = el('map-legend');
+    if (!box) return;
+    const mode = state.geoColorBy || 'heat';
+    const types = (window.GeoData && window.GeoData.EVENT_TYPES) || [];
+    const counts = typeCounts || {};
+    let total = 0;
+    for (const k of Object.keys(counts)) total += counts[k];
+    if (!total) total = 1;
+
+    let html = '<span class="legend-title">' + (mode === 'type' ? '类型着色' : '事件数') + '</span>';
+    if (mode === 'heat') {
+      html += '<span class="legend-item"><i class="legend-dot lv1"></i>1-3</span>' +
+        '<span class="legend-item"><i class="legend-dot lv2"></i>4-10</span>' +
+        '<span class="legend-item"><i class="legend-dot lv3"></i>10+</span>' +
+        '<span class="legend-sep"></span>';
+    }
+    // 类型标签 = 筛选按钮，背景填充宽度 = 该类型占比（替代原柱状图）
+    for (const t of types) {
+      const n = counts[t.id] || 0;
+      const ratio = Math.max(n / total, 0.05);
+      html += '<button class="type-btn' + (state.geoType === t.id ? ' active' : '') + '"' +
+        ' data-type="' + t.id + '"' +
+        ' style="--c:' + t.color + ';--r:' + ratio.toFixed(3) + '"' +
+        ' title="' + t.name + '：' + n + ' 条（点击筛选，再点取消）">' +
+        '<i class="type-btn-fill"></i>' +
+        '<span class="type-btn-text">' + t.name + ' ' + n + '</span>' +
+        '</button>';
+    }
+    html += '<span id="map-unlocated" class="legend-unlocated"></span>';
+    box.innerHTML = html;
+
+    box.querySelectorAll('.type-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.type;
+        state.geoType = state.geoType === id ? '' : id;
+        state.geoCity = '';
+        renderGeoMap();
+      });
+    });
+
+    const un = el('map-unlocated');
+    const agg = state.geoAgg;
+    if (un && agg) {
+      const t = state.geoType ? Geo.EVENT_TYPES.find(x => x.id === state.geoType) : null;
+      un.textContent = (t ? '已筛选「' + t.name + '」 · ' : '') +
+        (agg.unlocated.length ? ('未定位 ' + agg.unlocated.length + ' 条') : '');
+      un.onclick = agg.unlocated.length
+        ? () => { state.mapListTab = 'unlocated'; renderMapSide(); }
+        : null;
+    }
+  }
+
+  function renderTimeline(list) {
+    const box = el('geo-timeline');
+    if (!box) return;
+    const days = state.geoRange || 7;
+    const keys = [];
+    for (let i = days - 1; i >= 0; i--) keys.push(Store.geoDateKey(Date.now() - i * 86400000));
+    const buckets = {};
+    for (const k of keys) buckets[k] = 0;
+    for (const it of list) {
+      const k = Store.geoDateKey(it.timestamp);
+      if (k in buckets) buckets[k]++;
+    }
+    const max = Math.max(1, ...keys.map(k => buckets[k]));
+    box.innerHTML = '';
+    for (const k of keys) {
+      const bar = document.createElement('div');
+      bar.className = 'tl-bar' + (state.geoDay === k ? ' active' : '');
+      bar.style.height = Math.max(3, Math.round((buckets[k] / max) * 34)) + 'px';
+      bar.title = k + '：' + buckets[k] + ' 条' + (state.geoDay === k ? '（点击取消）' : '（点击只看这天）');
+      bar.addEventListener('click', () => {
+        state.geoDay = state.geoDay === k ? '' : k;
+        renderGeoMap();
+      });
+      box.appendChild(bar);
+    }
+  }
+
+  function setMapProgress(text) {
+    const listEl = el('map-list');
+    const titleEl = el('map-side-title');
+    if (titleEl) titleEl.textContent = text;
+    if (listEl) listEl.innerHTML = '<div class="placeholder">' + esc(text) + '</div>';
+  }
+
+  function selectCountry(bucket) {
+    if (!bucket) return;
+    state.geoSelected = bucket;
+    state.mapListTab = 'region';
+    state.geoCity = '';
+    renderMapSide();
+  }
+
+  function selectCountryIso(iso2) {
+    if (!iso2) return;
+    const b = state.geoAgg && state.geoAgg.byCountry.get(iso2);
+    if (b) selectCountry(b);
+    else showToast(Geo.countryName(iso2) + '：当前范围暂无相关报道');
+  }
+
+  function renderMapSide() {
+    const listEl = el('map-list');
+    const titleEl = el('map-side-title');
+    if (!listEl) return;
+
+    const tab = state.mapListTab || 'unlocated';
+    const tabsEl = el('map-list-tabs');
+    if (tabsEl) tabsEl.querySelectorAll('.seg-btn').forEach(b => b.classList.toggle('active', b.dataset.list === tab));
+
+    let items = [];
+    let title = '';
+    let cityList = [];
+    if (tab === 'region') {
+      const sel = state.geoSelected;
+      if (!sel) {
+        if (titleEl) titleEl.textContent = '当前地区';
+        const chips0 = el('map-city-chips');
+        if (chips0) chips0.classList.add('hidden');
+        listEl.className = 'map-list rows';
+        listEl.innerHTML = '<div class="placeholder">点击左侧地图上的国家，查看该国事件。</div>';
+        return;
+      }
+      items = sel.items || [];
+      cityList = sel.cityList || [];
+      if (state.geoCity) items = items.filter(it => it.__geoCity === state.geoCity);
+      title = sel.name + '（' + items.length + '）';
+    } else {
+      items = (state.geoAgg && state.geoAgg.unlocated) || [];
+      title = '未定位（' + items.length + '）';
+    }
+    if (titleEl) titleEl.textContent = title;
+
+    // 城市筛选 chips（仅当前地区、且城市数 > 1）
+    const chipsBox = el('map-city-chips');
+    if (chipsBox) {
+      chipsBox.innerHTML = '';
+      const showChips = tab === 'region' && cityList.length > 1;
+      chipsBox.classList.toggle('hidden', !showChips);
+      if (showChips) {
+        for (const c of cityList.slice(0, 10)) {
+          const chip = document.createElement('button');
+          chip.className = 'city-chip' + (state.geoCity === c.name ? ' active' : '');
+          chip.textContent = c.name + ' ' + c.count;
+          chip.addEventListener('click', () => {
+            state.geoCity = state.geoCity === c.name ? '' : c.name;
+            renderMapSide();
+          });
+          chipsBox.appendChild(chip);
+        }
+      }
+    }
+
+    if (!items.length) {
+      listEl.className = 'map-list rows';
+      listEl.innerHTML = '<div class="placeholder">' +
+        (tab === 'region' ? '该地区在当前范围内暂无相关报道。' : '没有未定位的新闻。') + '</div>';
+      return;
+    }
+
+    // 置顶：收藏 > 重点关注 > 其他；关闭后纯时间倒序
+    const pin = state.mapPin !== false;
+    const sorted = items.slice().sort((a, b) => {
+      if (pin) {
+        const sa = (isFav(a) ? 2 : 0) + (isWatchedSource(a) ? 1 : 0);
+        const sb = (isFav(b) ? 2 : 0) + (isWatchedSource(b) ? 1 : 0);
+        if (sa !== sb) return sb - sa;
+      }
+      return (b.timestamp || 0) - (a.timestamp || 0);
+    });
+
+    const mode = state.mapListMode || 'list';
+    listEl.className = 'map-list ' + (mode === 'cards' ? 'cards' : 'rows');
+    listEl.innerHTML = '';
+
+    if (mode === 'cards') {
+      const frag = document.createDocumentFragment();
+      for (const it of sorted) frag.appendChild(buildCard(it, false));
+      listEl.appendChild(frag);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const it of sorted) {
+      const row = document.createElement('div');
+      row.className = 'map-row' + (isFav(it) ? ' fav' : '') + (isWatchedSource(it) ? ' watched' : '');
+
+      const titleEl = document.createElement('div');
+      titleEl.className = 'map-row-title';
+      titleEl.textContent = it.title || '(无标题)';
+      row.appendChild(titleEl);
+
+      const metaRow = document.createElement('div');
+      metaRow.className = 'map-row-meta-row';
+      const metaEl = document.createElement('span');
+      metaEl.className = 'map-row-meta';
+      metaEl.textContent = (it.source || '') + ' · ' + dateStr(it.timestamp);
+      metaRow.appendChild(metaEl);
+      if (tab === 'unlocated') {
+        const fix = document.createElement('button');
+        fix.className = 'map-row-fix';
+        fix.textContent = '指定';
+        fix.addEventListener('click', (e) => { e.stopPropagation(); correctGeo(it); });
+        metaRow.appendChild(fix);
+      }
+      row.appendChild(metaRow);
+
+      row.addEventListener('click', () => openArticleModal(it));
+      frag.appendChild(row);
+    }
+    listEl.appendChild(frag);
+  }
+
+  async function correctGeo(it) {
+    if (!window.Geo) return;
+    const input = prompt('输入事发地国家（中文名 / 英文名 / ISO 代码，如：美国 或 US）：', '');
+    if (!input) return;
+    const iso2 = Geo.resolveCountry(input);
+    if (!iso2) { showToast('未识别该国家，请检查拼写'); return; }
+    settings.geoCorrections = settings.geoCorrections || {};
+    settings.geoCorrections[Store.dedupeKey(it)] = iso2;
+    const ok = await Store.saveSettings(settings);
+    if (!ok) { showToast('保存失败，请检查数据目录'); return; }
+    showToast('已修正为 ' + Geo.countryName(iso2));
+    renderGeoMap();
+  }
+
   function switchPage(page) {
     state.page = page;
     document.querySelectorAll('#top-nav .nav-pill').forEach(b => b.classList.toggle('active', b.dataset.page === page));
@@ -244,6 +771,9 @@
     if (page === 'sources') renderSources();
     if (page === 'favorites') renderFavorites();
     if (page === 'viz') renderViz();
+    if (page === 'map') { renderGeoMap(); restoreGeoAiProgress(); }
+    if (page === 'brief') renderBriefPage();
+    if (page === 'settings') refreshPiperStatus();
     if (page === 'settings') renderSettings();
   }
 
@@ -1103,6 +1633,13 @@
   function openArticleModal(item) {
     currentModalItem = item;
     markRead(item);
+    // 每篇文章独立翻译状态
+    state.translation = { key: '', view: 'original', status: 'idle', progress: 0, segments: [], originalHtml: null };
+    const mcReset = el('modal-content');
+    if (mcReset) mcReset.className = 'modal-content';
+    const cardReset = document.querySelector('#article-modal .modal-card');
+    if (cardReset) cardReset.classList.remove('trans-wide');
+    updateTranslateButton();
     renderModalTags(item);
     applyFooterMode(settings.modalFooter || 'docked');
     el('modal-title').textContent = item.title || '无标题';
@@ -1328,6 +1865,14 @@
 
   function renderModalContent(html, isSummaryOnly, statusNote) {
     const contentEl = el('modal-content');
+    // 正文重新渲染会破坏翻译包装，重置翻译状态（缓存仍在，重新点「翻译」秒开）
+    if (contentEl.classList.contains('trans-layout')) {
+      contentEl.className = 'modal-content';
+      state.translation = { key: '', view: 'original', status: 'idle', progress: 0, segments: [], originalHtml: null };
+      const cardEl = document.querySelector('#article-modal .modal-card');
+      if (cardEl) cardEl.classList.remove('trans-wide');
+      updateTranslateButton();
+    }
     contentEl.classList.remove('pdf-mode');
     const link = (currentModalItem && currentModalItem.link) || '';
     if (isPdfLink(link)) { renderPdfViewer(contentEl, link); return; }
@@ -1916,9 +2461,12 @@
       const key = cb.dataset.hot;
       cb.checked = settings.hot && settings.hot[key] !== false;
     });
-    el('set-geo-provider').value = settings.geo.provider || 'tencent';
-    el('set-geo-key').value = settings.geo.apiKey || '';
-    el('set-geo-style').value = settings.geo.mapStyleId || '';
+    const gProv = el('set-geo-provider');
+    if (gProv) gProv.value = settings.geo.provider || 'tencent';
+    const gKey = el('set-geo-key');
+    if (gKey) gKey.value = settings.geo.apiKey || '';
+    const gStyle = el('set-geo-style');
+    if (gStyle) gStyle.value = settings.geo.mapStyleId || '';
     el('set-datadir').value = settings.dataDir || '';
     el('set-font-size').value = settings.fontSize || 'm';
     el('set-proxy-prefix').value = settings.proxyPrefix || '';
@@ -1930,7 +2478,17 @@
     el('set-llm-model').value = (settings.llm && settings.llm.model) || '';
     el('set-llm-brief-auto').checked = !!(settings.llm && settings.llm.briefAuto);
     el('set-tts-provider').value = (settings.tts && settings.tts.provider) || 'system';
-    el('set-tts-voice').value = (settings.tts && settings.tts.voice) || 'zh-CN';
+    const voiceSel = el('set-tts-voice');
+    if (voiceSel) {
+      const v = (settings.tts && settings.tts.voice) || 'auto';
+      voiceSel.value = Array.from(voiceSel.options).some(o => o.value === v) ? v : 'auto';
+    }
+    el('set-translate-strict').checked = settings.translateStrict !== false;
+    const gi = el('set-glossary-info');
+    if (gi) {
+      const G = window.GLOSSARY;
+      gi.value = G ? ('内置基础词表 v' + G.version + '（' + G.count + ' 条）') : '未加载';
+    }
     el('set-fever-enabled').checked = !!(settings.fever && settings.fever.enabled);
     el('set-rsshub-base').value = (settings.rsshub && settings.rsshub.base) || 'https://rsshub.app';
     const lt = el('update-line-toggle');
@@ -2112,9 +2670,9 @@
     el('settings-hot').querySelectorAll('input[type="checkbox"]').forEach(cb => {
       settings.hot[cb.dataset.hot] = cb.checked;
     });
-    settings.geo.provider = el('set-geo-provider').value;
-    settings.geo.apiKey = el('set-geo-key').value.trim();
-    settings.geo.mapStyleId = el('set-geo-style').value.trim();
+    if (el('set-geo-provider')) settings.geo.provider = el('set-geo-provider').value;
+    if (el('set-geo-key')) settings.geo.apiKey = el('set-geo-key').value.trim();
+    if (el('set-geo-style')) settings.geo.mapStyleId = el('set-geo-style').value.trim();
     settings.dataDir = el('set-datadir').value.trim();
     settings.fontSize = el('set-font-size').value || 'm';
     settings.proxyPrefix = el('set-proxy-prefix').value.trim();
@@ -2129,6 +2687,7 @@
     settings.tts = settings.tts || {};
     settings.tts.provider = el('set-tts-provider').value;
     settings.tts.voice = el('set-tts-voice').value.trim();
+    settings.translateStrict = el('set-translate-strict').checked;
     settings.fever = settings.fever || {};
     settings.fever.enabled = el('set-fever-enabled').checked;
     settings.rsshub = settings.rsshub || {};
@@ -2318,57 +2877,1052 @@
     el('brief-modal').classList.remove('hidden');
   }
   function closeBriefModal() { el('brief-modal').classList.add('hidden'); }
-  async function translateCurrentArticle() {
+  // ---------- 术语表：扫描 / 提示词 / 一致性校验 ----------
+  function wordBoundaryIndexOf(lower, word) {
+    if (!word) return -1;
+    const isWord = c => /[0-9a-z]/.test(c || '');
+    let idx = lower.indexOf(word);
+    while (idx >= 0) {
+      const before = idx > 0 ? lower[idx - 1] : '';
+      const after = lower[idx + word.length] || '';
+      if (!isWord(before) && !isWord(after)) return idx;
+      idx = lower.indexOf(word, idx + 1);
+    }
+    return -1;
+  }
+
+  /** 扫描文本命中的术语，按出现次数降序 */
+  function glossaryMatch(text) {
+    const G = window.GLOSSARY;
+    if (!G || !G.terms || !text) return [];
+    const lower = String(text).toLowerCase();
+    const map = new Map();
+    for (const t of G.terms) {
+      if (wordBoundaryIndexOf(lower, t.lower) < 0) continue;
+      const hit = map.get(t.lower);
+      if (hit) hit.count++;
+      else map.set(t.lower, { term: t, count: 1 });
+    }
+    return Array.from(map.values()).sort((a, b) => b.count - a.count);
+  }
+
+  function buildGlossaryPrompt(hits, strict) {
+    const G = window.GLOSSARY || {};
+    if (!hits.length) {
+      return '\n\n译文须符合简体中文新闻表达习惯：不逐字直译、不保留英文语序、' +
+        '专有名词首次出现给中文全称并在括号内附英文缩写。';
+    }
+    const top = hits.slice(0, 40);
+    const domains = [];
+    for (const h of top) {
+      if (h.term.domain && domains.indexOf(h.term.domain) < 0) domains.push(h.term.domain);
+    }
+    const names = G.domainNames || {};
+    const domainText = domains.slice(0, 3).map(d => names[d] || d).join('、');
+    let p = '\n\n本文涉及「' + domainText + '」领域，请使用该领域的中文专业表达。';
+    p += '\n\n【术语表】' + (strict
+      ? '以下术语必须严格使用指定译法，不得替换为同义词：'
+      : '以下术语优先使用指定译法：');
+    p += '\n' + top.map(h => h.term.en + ' → ' + h.term.zh).join('\n');
+    p += '\n\n译文须符合简体中文新闻表达习惯：不逐字直译、不保留英文语序。';
+    return p;
+  }
+
+  /** 找出「原文有该术语、译文没用到标准译法」的项 */
+  function glossaryIssues(src, dst, hits) {
+    const out = [];
+    const srcLower = String(src || '').toLowerCase();
+    for (const h of hits) {
+      if (!h.term.strict) continue;
+      if (srcLower.indexOf(h.term.lower) < 0) continue;
+      if ((dst || '').indexOf(h.term.zh) < 0) out.push(h.term);
+    }
+    return out;
+  }
+
+  async function repairWithGlossary(text, terms) {
+    const list = terms.map(t => t.en + ' → ' + t.zh).join('\n');
+    const res = await callLLM([
+      {
+        role: 'system',
+        content: '你是译审。请修正译文，使其包含指定术语的标准译法，其余内容与语气保持不变。只输出修正后的译文，不要解释。'
+      },
+      { role: 'user', content: '术语：\n' + list + '\n\n译文：\n' + text }
+    ]);
+    return (res && res.ok && res.text) ? res.text.trim() : '';
+  }
+
+  // ---------- 全文翻译（分段 + 缓存 + 原文/译文/对照三视图） ----------
+  const TRANS_BATCH = 12;       // 每批段落数
+  const TRANS_CONCURRENCY = 3;  // 并行批次数
+
+  // 常见缩写白名单（小写、不含结尾点）：宁可少切，不可错切
+  const SENT_ABBR = new Set([
+    // 军衔与警衔
+    'lt', 'gen', 'col', 'sgt', 'capt', 'cpt', 'maj', 'adm', 'cmdr', 'pfc', 'cpl', 'pvt',
+    'brig', 'insp', 'det', 'supt',
+    // 头衔
+    'mr', 'mrs', 'ms', 'dr', 'prof', 'sr', 'jr', 'st', 'rev', 'hon', 'gov', 'sen', 'rep', 'pres',
+    // 通用缩写
+    'vs', 'etc', 'cf', 'al', 'fig', 'figs', 'vol', 'vols', 'ch', 'sec', 'dept', 'univ',
+    'inc', 'ltd', 'co', 'corp', 'ave', 'blvd', 'rd', 'no', 'nos', 'pp', 'ed', 'eds',
+    'est', 'approx', 'esp', 'min', 'max', 'avg', 'ref', 'refs', 'eq', 'eqs', 'temp',
+    // 月份
+    'jan', 'feb', 'mar', 'apr', 'jun', 'jul', 'aug', 'sep', 'sept', 'oct', 'nov', 'dec',
+    // 星期
+    'mon', 'tue', 'tues', 'wed', 'thu', 'thur', 'thurs', 'fri', 'sat', 'sun',
+    // 国家 / 地区 / 组织
+    'u.s', 'u.k', 'u.n', 'e.u', 'd.c'
+  ]);
+
+  // ---------- 分句（中英自适应） ----------
+  function splitSentences(text) {
+    const src = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!src) return [];
+    const out = [];
+    let buf = '';
+
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i];
+      buf += ch;
+
+      let cut = (ch === '。' || ch === '！' || ch === '？' || ch === '!' || ch === '?');
+      if (!cut && ch === '.') {
+        const next = src[i + 1];
+        const atEnd = !next || /\s/.test(next);
+        if (!atEnd) continue; // 词中点（URL、小数、版本号、邮箱）一律不切
+
+        const tail = buf.replace(/\s+$/, '');
+        const m = tail.match(/([A-Za-z][A-Za-z.]*)\.$/);
+        const word = m ? m[1] : '';
+
+        if (/^[A-Z]$/.test(word)) continue;                       // 人名首字母 J. / A.
+        if (word && SENT_ABBR.has(word.toLowerCase())) continue;   // 军衔/头衔/月份等
+        if (/(?:e\.g|i\.e|a\.m|p\.m)$/i.test(tail)) continue;      // 带点的缩写
+
+        cut = true;
+      }
+
+      if (cut) {
+        const s = buf.trim();
+        if (s) out.push(s);
+        buf = '';
+      }
+    }
+    const last = buf.trim();
+    if (last) out.push(last);
+    return out.filter(s => s.replace(/[\s。！？.!?…]/g, '').length > 1);
+  }
+
+  function collectTransSegments() {
+    const root = el('modal-content');
+    if (!root) return [];
+    const nodes = Array.from(root.querySelectorAll('p, h2, h3, h4, blockquote, li'))
+      .filter(n => {
+        const txt = (n.textContent || '').replace(/\s+/g, ' ').trim();
+        // 排除仅含子块的容器节点，避免重复
+        return txt.length >= 12 && !n.querySelector('p, li, h2, h3');
+      });
+    if (nodes.length) {
+      const out = [];
+      for (const n of nodes) {
+        const text = (n.textContent || '').replace(/\s+/g, ' ').trim();
+        for (const s of splitSentences(text)) out.push({ node: n, text: s });
+      }
+      if (out.length) return out;
+    }
+    // 纯文本兜底：按空行切段，再切句
+    const raw = (root.textContent || '').trim();
+    if (raw.length < 12) return [];
+    const out = [];
+    for (const para of raw.split(/\n{2,}/)) {
+      for (const s of splitSentences(para)) out.push({ node: null, text: s });
+    }
+    return out;
+  }
+
+  async function translateSegmentBatch(items, glossaryPrompt) {
+    const payload = items.map((s, i) => ({ i, t: s.text.slice(0, 1800) }));
+    const res = await callLLM([
+      {
+        role: 'system',
+        content: '你是专业新闻翻译。输入 JSON 数组 [{i,t}]，逐条翻译为简体中文。要求：' +
+          '只输出 JSON 数组 [{"i":序号,"t":"译文"}]；保留人名、机构名、产品名、数字与单位；' +
+          '不添加解释或评论；不合并、不拆分、不遗漏任何条目。' + (glossaryPrompt || '')
+      },
+      { role: 'user', content: JSON.stringify(payload) }
+    ]);
+    if (!res || !res.ok) throw new Error((res && res.reason) || 'LLM 调用失败');
+    const arr = parseGeoJsonArray(res.text);
+    const map = new Map();
+    for (const r of arr) {
+      if (r && typeof r.i === 'number' && typeof r.t === 'string') map.set(r.i, r.t);
+    }
+    return map;
+  }
+
+  async function translateArticle() {
     if (!currentModalItem) return;
     const llm = settings.llm || {};
     if (!llm.enabled) { showToast('请先在「设置 → 智能助手」启用 LLM'); return; }
-    const title = currentModalItem.title || '';
-    const summary = FeedParser.stripHtml(currentModalItem.summary || '').trim();
-    const btn = el('modal-translate');
-    if (btn) { btn.disabled = true; btn.textContent = '翻译中…'; }
-    const res = await callLLM([{ role: 'user', content: '请把下面的新闻标题和摘要翻译成中文（若已是中文则润色），只输出结果：\n\n标题：' + title + '\n摘要：' + summary }]);
-    if (btn) { btn.disabled = false; btn.textContent = '翻译'; }
-    if (res && res.ok) showBriefModal('翻译结果', res.text);
-    else showToast('翻译失败：' + ((res && res.reason) || '未知错误'));
+
+    const segs = collectTransSegments();
+    if (!segs.length) { showToast('没有可翻译的正文'); return; }
+
+    // 术语扫描（中文源不需要）
+    const isZh = /^zh/i.test(currentModalItem.lang || '');
+    const fullText = segs.map(s => s.text).join('\n');
+    const hits = isZh ? [] : glossaryMatch(fullText);
+    const strictMode = settings.translateStrict !== false;
+    const glossaryPrompt = buildGlossaryPrompt(hits, strictMode);
+
+    const t = state.translation;
+    const key = Store.hashKey(currentModalItem.link || currentModalItem.title || '');
+    t.key = key;
+    t.segments = segs.map(s => ({ src: s.text, dst: '' }));
+    t.status = 'loading';
+    t.progress = 0;
+    updateTranslateButton();
+
+    // 1) 命中缓存：零 token 消耗
+    const cached = await Store.loadTranslate(key);
+    if (cached && cached.segments && cached.segments.length === segs.length) {
+      t.segments = cached.segments;
+      t.status = 'done';
+      applyTranslationView(t.pendingView || 'dual');
+      t.pendingView = '';
+      showToast('已从缓存载入译文');
+      return;
+    }
+
+    // 2) 分批并发翻译
+    const batches = [];
+    for (let i = 0; i < segs.length; i += TRANS_BATCH) {
+      batches.push({ start: i, items: segs.slice(i, i + TRANS_BATCH) });
+    }
+    const results = new Array(segs.length).fill('');
+    let doneCount = 0;
+    const queue = batches.slice();
+
+    const worker = async () => {
+      while (queue.length) {
+        const b = queue.shift();
+        try {
+          const map = await translateSegmentBatch(b.items, glossaryPrompt);
+          map.forEach((val, i) => {
+            const idx = b.start + i;
+            if (idx < results.length) results[idx] = val;
+          });
+        } catch (e) {
+          console.warn('[translate] batch failed:', e && e.message);
+        } finally {
+          doneCount += b.items.length;
+          t.progress = doneCount / segs.length;
+          updateTranslateButton();
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(TRANS_CONCURRENCY, batches.length) }, worker));
+
+    const okCount = results.filter(Boolean).length;
+    if (!okCount) {
+      t.status = 'error';
+      updateTranslateButton();
+      showToast('翻译失败，请检查 LLM 配置');
+      return;
+    }
+
+    t.segments = segs.map((s, i) => ({ src: s.text, dst: results[i] || '' }));
+
+    // 严格模式：术语一致性校验 + 二次修正（最多 5 段，避免成本失控）
+    if (strictMode && hits.some(h => h.term.strict)) {
+      let repaired = 0;
+      for (let i = 0; i < t.segments.length && repaired < 5; i++) {
+        const seg = t.segments[i];
+        const issues = glossaryIssues(seg.src, seg.dst, hits);
+        if (!issues.length) continue;
+        const fixed = await repairWithGlossary(seg.dst, issues);
+        if (fixed) { seg.dst = fixed; repaired++; }
+      }
+      if (repaired) showToast('已按术语表修正 ' + repaired + ' 段');
+    }
+
+    t.status = 'done';
+    await Store.saveTranslate(key, {
+      link: currentModalItem.link || '',
+      title: currentModalItem.title || '',
+      segments: t.segments
+    });
+    applyTranslationView(t.pendingView || 'dual');
+    t.pendingView = '';
+    showToast('翻译完成（' + okCount + '/' + segs.length + ' 段）');
   }
+
+  function wrapTranslationRows(root, segments) {
+    const nodes = Array.from(root.querySelectorAll('p, h2, h3, h4, blockquote, li'))
+      .filter(n => {
+        const txt = (n.textContent || '').trim();
+        return txt.length >= 12 && !n.querySelector('p, li, h2, h3');
+      });
+    let segIdx = 0;
+    nodes.forEach(node => {
+      const text = (node.textContent || '').replace(/\s+/g, ' ').trim();
+      const sents = splitSentences(text);
+      if (!sents.length) return;
+      const isLi = node.tagName.toLowerCase() === 'li';
+      const wrap = document.createElement('div');
+      wrap.className = 'trans-para' + (isLi ? ' trans-li' : '');
+      for (const s of sents) {
+        const seg = segments[segIdx] || { src: s, dst: '' };
+        const row = document.createElement('div');
+        row.className = 'trans-row';
+        row.dataset.seg = String(segIdx);
+        const src = document.createElement('div');
+        src.className = 'trans-src';
+        src.textContent = s;
+        const dst = document.createElement('div');
+        dst.className = 'trans-dst';
+        dst.textContent = seg.dst || '（未翻译）';
+        row.appendChild(src);
+        row.appendChild(dst);
+        wrap.appendChild(row);
+        segIdx++;
+      }
+      node.parentNode.replaceChild(wrap, node);
+    });
+  }
+
+  function applyTranslationView(view) {
+    const root = el('modal-content');
+    const card = document.querySelector('#article-modal .modal-card');
+    if (!root) return;
+    const t = state.translation;
+    t.view = view;
+
+    if (!root.classList.contains('trans-layout')) {
+      t.originalHtml = root.innerHTML;
+      wrapTranslationRows(root, t.segments);
+      root.classList.add('trans-layout');
+    }
+
+    root.classList.toggle('only-src', view === 'original');
+    root.classList.toggle('only-dst', view === 'translated');
+    root.classList.toggle('dual', view === 'dual');
+    if (card) card.classList.toggle('trans-wide', view === 'dual');
+    updateTranslateButton();
+  }
+
+  function updateTranslateButton() {
+    const tabs = el('modal-trans-tabs');
+    if (!tabs) return;
+    const t = state.translation;
+    tabs.querySelectorAll('.seg-btn').forEach(b => {
+      b.classList.toggle('active', t.status === 'done' && b.dataset.tview === t.view);
+      b.classList.toggle('busy', t.status === 'loading');
+    });
+    tabs.title = t.status === 'loading'
+      ? ('翻译中 ' + Math.round((t.progress || 0) * 100) + '%')
+      : (t.status === 'done' ? '切换原文 / 译文 / 对照' : '点击「译文」或「对照」开始翻译');
+  }
+
+  async function onTransTabClick(view) {
+    const t = state.translation;
+    if (t.status === 'loading') return;
+    if (view === 'original') {
+      applyTranslationView('original');
+      return;
+    }
+    if (t.status !== 'done') {
+      t.pendingView = view;
+      await translateArticle();
+      return;
+    }
+    applyTranslationView(view);
+  }
+  async function refreshPiperStatus() {
+    const node = el('set-piper-status');
+    if (!node) return;
+    if (!window.electronAPI || !window.electronAPI.piperStatus) { node.textContent = '仅桌面版'; return; }
+    try {
+      const r = await window.electronAPI.piperStatus();
+      const ok = !!(r && r.installed);
+      node.textContent = ok ? ('已安装 · ' + (r.models[0] || '模型')) : '未安装';
+      node.classList.toggle('ok', ok);
+    } catch (_) { node.textContent = '检测失败'; }
+  }
+
+  // ---------- 简报页 ----------
+  let briefCurrent = null;
+
+  // ---------- 简报：事件聚类（本地规则，零 AI） ----------
+  function briefTitleKey(t) {
+    return String(t || '').toLowerCase().replace(/[^\w\u4e00-\u9fa5]+/g, '');
+  }
+  function briefBigrams(s) {
+    const set = new Set();
+    for (let i = 0; i < s.length - 1; i++) set.add(s.slice(i, i + 2));
+    return set;
+  }
+  function briefSimilarity(a, b) {
+    if (!a || !b) return 0;
+    const A = briefBigrams(a);
+    const B = briefBigrams(b);
+    if (!A.size || !B.size) return 0;
+    let inter = 0;
+    for (const x of A) if (B.has(x)) inter++;
+    return inter / Math.min(A.size, B.size);
+  }
+  // 同一事件的多家报道合并成簇，来源数是最强的重要性信号
+  function buildBriefClusters(items, limit) {
+    const gradeVal = it => ({ P0: 3, P1: 2, P2: 1 }[it.grade] || 0);
+    const sorted = items.slice().sort((a, b) => {
+      const ga = gradeVal(a), gb = gradeVal(b);
+      if (ga !== gb) return gb - ga;
+      return (b.timestamp || 0) - (a.timestamp || 0);
+    });
+    const clusters = [];
+    for (const it of sorted) {
+      const key = briefTitleKey(it.title);
+      if (key.length < 6) continue;
+      let hit = null;
+      for (const c of clusters) {
+        if (briefSimilarity(key, c.key) >= 0.55) { hit = c; break; }
+      }
+      if (hit) {
+        hit.items.push(it);
+        hit.sources.add(it.source || '未知');
+      } else {
+        clusters.push({ key, title: it.title || '', items: [it], sources: new Set([it.source || '未知']) });
+      }
+    }
+    clusters.sort((a, b) => {
+      if (b.sources.size !== a.sources.size) return b.sources.size - a.sources.size;
+      return (b.items[0].timestamp || 0) - (a.items[0].timestamp || 0);
+    });
+    return clusters.slice(0, limit || 24);
+  }
+
+  async function renderBriefPage() {
+    const listEl = el('brief-list');
+    if (!listEl) return;
+    const briefs = await Store.loadBriefs();
+    listEl.innerHTML = '';
+    if (!briefs.length) {
+      briefCurrent = null;
+      listEl.innerHTML = '<div class="placeholder">暂无简报，点击「生成」创建。</div>';
+      renderBriefDetail();
+      return;
+    }
+    if (!briefCurrent || !briefs.some(b => b.id === briefCurrent.id)) briefCurrent = briefs[0];
+    let lastGroup = '';
+    const today = new Date();
+    const yest = new Date(today.getTime() - 86400000);
+    for (const b of briefs) {
+      const d = new Date(b.ts || 0);
+      let group;
+      if (d.toDateString() === today.toDateString()) group = '今天';
+      else if (d.toDateString() === yest.toDateString()) group = '昨天';
+      else group = d.toLocaleDateString('zh-CN');
+      if (group !== lastGroup) {
+        const gh = document.createElement('div');
+        gh.className = 'brief-group';
+        gh.textContent = group;
+        listEl.appendChild(gh);
+        lastGroup = group;
+      }
+      const item = document.createElement('div');
+      item.className = 'brief-item' + (briefCurrent.id === b.id ? ' active' : '');
+      const t = document.createElement('div');
+      t.className = 'brief-item-title';
+      t.textContent = b.title || '未命名简报';
+      const m = document.createElement('div');
+      m.className = 'brief-item-meta';
+      m.textContent = (b.dateText || '') + ' · ' + (b.count || 0) + ' 条';
+      const sub = document.createElement('div');
+      sub.className = 'brief-item-sub';
+      const plain = String(b.content || '')
+        .replace(/^#.*$/gm, '')
+        .replace(/[#*`>\-]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      sub.textContent = plain.slice(0, 60);
+      item.appendChild(t);
+      item.appendChild(m);
+      item.appendChild(sub);
+      item.addEventListener('click', () => {
+        briefCurrent = b;
+        renderBriefPage();
+      });
+      listEl.appendChild(item);
+    }
+    renderBriefDetail();
+  }
+
+  function renderBriefDetail() {
+    const view = el('brief-view');
+    const titleEl = el('brief-title');
+    if (!view) return;
+    if (!briefCurrent) {
+      if (titleEl) titleEl.textContent = '';
+      view.innerHTML = '<div class="placeholder">选择左侧简报查看，或点击「生成」。</div>';
+      return;
+    }
+    if (titleEl) titleEl.textContent = briefCurrent.title || '';
+
+    const refs = briefCurrent.refs || [];
+    let html = renderMarkdown(briefCurrent.content || '');
+
+    if (refs.length) {
+      // 角标 → 方形深色按钮；越界编号不渲染
+      html = html.replace(/\[(\d+)\]/g, (m, d) => {
+        const n = Number(d);
+        if (!refs.some(r => r.n === n)) return m;
+        return '<button class="cite-btn" data-ref="' + n + '" title="查看引用资料">' + n + '</button>';
+      });
+      html += '<h2 class="brief-ref-title">参考资料</h2><div class="ref-cards">';
+      for (const r of refs) {
+        html += '<div class="ref-card" id="brief-ref-' + r.n + '">' +
+          '<span class="ref-num">' + r.n + '</span>' +
+          '<div class="ref-body"><div class="ref-title">' + esc(r.title) + '</div>' +
+          '<div class="ref-meta">' + esc(r.sources.join(' / ')) + '</div></div>' +
+          (r.link ? '<a href="#" class="ref-link" data-url="' + esc(r.link) + '">原文</a>' : '') +
+          '</div>';
+      }
+      html += '</div>';
+    }
+
+    const srcCount = refs.reduce((n, r) => n + (r.sources ? r.sources.length : 0), 0);
+    const overview = '<div class="brief-overview">' +
+      '<div class="brief-stat-card"><b>' + refs.length + '</b><span>事件</span></div>' +
+      '<div class="brief-stat-card"><b>' + srcCount + '</b><span>来源</span></div>' +
+      '<div class="brief-stat-card"><b>' + (briefCurrent.count || 0) + '</b><span>新闻</span></div>' +
+      '</div>';
+    view.innerHTML = overview + html;
+    wrapBriefSections(view);
+
+    view.querySelectorAll('.cite-btn').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openCitePop(btn, Number(btn.dataset.ref), refs);
+      });
+    });
+    view.querySelectorAll('.ref-link').forEach(a => {
+      a.addEventListener('click', (e) => {
+        e.preventDefault();
+        const url = a.dataset.url;
+        if (url && window.electronAPI && window.electronAPI.openExternal) window.electronAPI.openExternal(url);
+      });
+    });
+  }
+
+  // 把每个 h2 之后的内容包成可折叠区块
+  function wrapBriefSections(view) {
+    const heads = Array.from(view.querySelectorAll('h2'));
+    for (const h of heads) {
+      if (h.classList.contains('brief-ref-title')) continue;
+      const body = document.createElement('div');
+      body.className = 'brief-sec-body';
+      let n = h.nextSibling;
+      while (n && !(n.nodeType === 1 && /^H2$/i.test(n.tagName))) {
+        const next = n.nextSibling;
+        body.appendChild(n);
+        n = next;
+      }
+      h.parentNode.insertBefore(body, h.nextSibling);
+      h.classList.add('brief-sec-head');
+      h.addEventListener('click', () => {
+        body.classList.toggle('collapsed');
+        h.classList.toggle('collapsed');
+      });
+    }
+  }
+
+  function showBriefSkeleton() {
+    const view = el('brief-view');
+    if (!view) return;
+    view.innerHTML = '<div class="brief-skeleton">' +
+      '<div class="sk-line w40"></div><div class="sk-line"></div><div class="sk-line w85"></div>' +
+      '<div class="sk-line w65"></div><div class="sk-line"></div><div class="sk-line w75"></div>' +
+      '</div>';
+  }
+
+  // 导出 PDF 用的独立 HTML（浅色排版，适合打印）
+  function buildBriefPrintHtml(brief) {
+    const refs = brief.refs || [];
+    let body = renderMarkdown(brief.content || '');
+    if (refs.length) {
+      body = body.replace(/\[(\d+)\]/g, '<sup>[$1]</sup>');
+      body += '<h2>参考资料</h2><ol class="refs">' +
+        refs.map(r => '<li>' + esc(r.title) + ' — ' + esc(r.sources.join(' / ')) + '</li>').join('') +
+        '</ol>';
+    }
+    return '<!DOCTYPE html><html><head><meta charset="utf-8"><style>' +
+      'body{font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;max-width:760px;margin:0 auto;line-height:1.85;color:#1a1a1a;font-size:14px;}' +
+      'h1{font-size:24px;margin:0 0 8px;}h2{font-size:18px;margin:26px 0 10px;border-bottom:1px solid #e5e5e5;padding-bottom:6px;}' +
+      'h3{font-size:15px;}p{margin:0 0 12px;}ul,ol{padding-left:1.4em;}' +
+      'sup{color:#0a84ff;font-size:10px;}' +
+      '.meta{color:#888;font-size:12px;margin-bottom:22px;}' +
+      'ol.refs{font-size:12px;color:#555;}ol.refs li{margin:4px 0;}' +
+      '</style></head><body><h1>' + esc(brief.title || '每日简报') + '</h1>' +
+      '<div class="meta">' + esc(brief.dateText || '') + ' · 汇总 ' + (brief.count || 0) + ' 条新闻</div>' +
+      body + '</body></html>';
+  }
+
+  function openCitePop(anchor, n, refs) {
+    const ref = (refs || []).find(r => r.n === n);
+    if (!ref) return;
+    let pop = el('cite-pop');
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = 'cite-pop';
+      pop.className = 'cite-pop hidden';
+      document.body.appendChild(pop);
+    }
+    pop.innerHTML = '<div class="cite-pop-title">' + esc(ref.title) + '</div>' +
+      '<div class="cite-pop-meta">' + esc(ref.sources.join(' / ')) + '</div>' +
+      (ref.summary ? '<div class="cite-pop-sum">' + esc(ref.summary) + '</div>' : '') +
+      (ref.link ? '<button class="cite-pop-open">用浏览器打开原文</button>' : '');
+    const rect = anchor.getBoundingClientRect();
+    const pw = Math.min(340, window.innerWidth - 24);
+    let left = rect.left + rect.width / 2 - pw / 2;
+    left = Math.max(12, Math.min(window.innerWidth - pw - 12, left));
+    let top = rect.bottom + 8;
+    if (top + 220 > window.innerHeight) top = Math.max(12, rect.top - 228);
+    pop.style.left = left + 'px';
+    pop.style.top = top + 'px';
+    pop.style.width = pw + 'px';
+    pop.classList.remove('hidden');
+    const openBtn = pop.querySelector('.cite-pop-open');
+    if (openBtn) openBtn.addEventListener('click', () => {
+      if (window.electronAPI && window.electronAPI.openExternal) window.electronAPI.openExternal(ref.link);
+      pop.classList.add('hidden');
+    });
+  }
+
   async function generateBrief() {
+    if (!currentModalItem) return;
     const llm = settings.llm || {};
     if (!llm.enabled) { showToast('请先在「设置 → 智能助手」启用 LLM'); return; }
     const cutoff = Date.now() - 24 * 3600 * 1000;
-    const recent = state.news.filter(it => (it.timestamp || 0) >= cutoff).slice(0, 50);
+    const recent = state.news.filter(it => (it.timestamp || 0) >= cutoff);
     if (!recent.length) { showToast('暂无最近 24 小时新闻'); return; }
-    const titles = recent.map(it => '- [' + (it.source || '') + '] ' + (it.title || '')).join('\n');
-    showToast('正在生成简报，请稍候…');
-    const res = await callLLM([{ role: 'user', content: '以下是最近 24 小时的重要新闻标题，请生成一份简洁的每日简报：分 3~5 个主题板块，每板块 2~3 句概括要点，最后用「今日要闻」列出最重要的 3 条。用 Markdown 输出。\n\n' + titles }]);
-    if (res && res.ok) showBriefModal('每日简报', res.text);
-    else showToast('简报生成失败：' + ((res && res.reason) || '未知错误'));
-  }
-  // ---------- 朗读（TTS：系统 / 云端） ----------
-  function speak(text) {
-    if (!text) return;
-    const tts = settings.tts || {};
-    if (tts.provider === 'cloud') {
-      const llm = settings.llm || {};
-      if (!window.electronAPI || !window.electronAPI.ttsCloud) { showToast('仅桌面版支持'); return; }
-      window.electronAPI.ttsCloud({ apiKey: llm.apiKey, baseUrl: llm.baseUrl, model: 'tts-1', voice: tts.voice || 'alloy', text }).then(r => {
-        if (r && r.ok) { new Audio('data:audio/mp3;base64,' + r.audio).play(); }
-        else showToast('朗读失败：' + ((r && r.reason) || '未知错误'));
-      });
-    } else {
-      try {
-        speechSynthesis.cancel();
-        const u = new SpeechSynthesisUtterance(text);
-        u.lang = tts.voice || 'zh-CN';
-        speechSynthesis.speak(u);
-      } catch (e) { showToast('朗读失败'); }
+
+    // 先生成占位骨架，避免长时间无反馈
+    switchPage('brief');
+    showBriefSkeleton();
+
+    // 阶段 1：本地聚类（同一事件多源合并）
+    const clusters = buildBriefClusters(recent, 24);
+    if (!clusters.length) { showToast('没有可汇总的事件'); return; }
+
+    const refs = clusters.map((c, i) => ({
+      n: i + 1,
+      title: c.title,
+      summary: FeedParser.stripHtml(c.items[0].summary || '').replace(/\s+/g, ' ').trim().slice(0, 160),
+      sources: Array.from(c.sources).slice(0, 4),
+      link: c.items[0].link || '',
+      count: c.items.length
+    }));
+
+    const material = refs.map(r =>
+      '[' + r.n + '] ' + r.title +
+      '\n    来源数 ' + r.sources.length + '：' + r.sources.join(' / ') +
+      (r.summary ? '\n    摘要：' + r.summary : '')
+    ).join('\n\n');
+
+    showToast('正在汇总 ' + refs.length + ' 个事件…');
+
+    // 阶段 2：结构化撰写（禁止编造、强制角标、中立客观）
+    const prompt = [
+      '你是国际新闻编辑。基于下面的事件清单撰写当日简报。',
+      '',
+      '硬性要求：',
+      '1. 只使用清单中的事实，禁止添加清单外的信息、数字或推断',
+      '2. 每个论断后必须用 [n] 标注来源编号（可多个，如 [1][2]）',
+      '3. 每条包含：发生了什么（含关键数字）、影响或意义（1-2 句分析）',
+      '4. 中立客观：不使用情绪化形容词，不作预测，多源说法不一致时并列呈现',
+      '5. 结构：## 今日要闻（3 条）→ ## 国际 / ## 经济 / ## 科技 / ## 社会（只写有内容的板块）',
+      '6. 不要输出"参考资料"章节（由系统自动生成）',
+      '7. 总长 1200-1800 字，Markdown 输出',
+      '',
+      '事件清单：',
+      material
+    ].join('\n');
+
+    const res = await callLLM([{ role: 'user', content: prompt }]);
+    if (!res || !res.ok) {
+      showToast('简报生成失败：' + ((res && res.reason) || '未知错误'));
+      return;
     }
+
+    // 校验角标：剔除越界引用（防模型编号幻觉）
+    let content = String(res.text || '');
+    content = content.replace(/\[(\d+)\]/g, (m, d) => {
+      const n = Number(d);
+      return (n >= 1 && n <= refs.length) ? m : '';
+    });
+
+    const now = new Date();
+    const brief = {
+      id: 'b' + now.getTime(),
+      ts: now.getTime(),
+      dateText: now.toLocaleString('zh-CN'),
+      title: '每日简报 · ' + now.toLocaleDateString('zh-CN'),
+      content,
+      refs,
+      count: recent.length
+    };
+    await Store.saveBrief(brief);
+    briefCurrent = brief;
+    switchPage('brief');
+    showToast('简报已生成（' + refs.length + ' 个事件）');
   }
+  // ---------- 朗读（TTS：分段 + 当前段落高亮 + 引擎降级） ----------
+  const ttsState = { segs: [], idx: -1, playing: false, paused: false, audio: null };
+  let ttsGen = 0; // 每次停止递增；在途的异步合成结果据此丢弃，避免「已关闭仍在播放」
+
+  // 引擎链：Edge（免费在线）→ 系统（离线兜底）；OpenAI 仅在显式选择时使用
+  function ttsEngine() {
+    const tts = settings.tts || {};
+    if (tts.provider === 'edge') return 'edge';
+    if (tts.provider === 'cloud') {
+      const base = String((settings.llm || {}).baseUrl || '').toLowerCase();
+      return base.indexOf('deepseek') >= 0 ? 'system' : 'cloud';
+    }
+    return 'system';
+  }
+
+  // 语言 → 音色映射（Edge / 系统）
+  const VOICE_MAP = {
+    zh: { edge: 'zh-CN-XiaoxiaoNeural', sys: 'zh-CN' },
+    en: { edge: 'en-US-AriaNeural', sys: 'en-US' },
+    ja: { edge: 'ja-JP-NanamiNeural', sys: 'ja-JP' },
+    ko: { edge: 'ko-KR-SunHiNeural', sys: 'ko-KR' },
+    fr: { edge: 'fr-FR-DeniseNeural', sys: 'fr-FR' },
+    de: { edge: 'de-DE-KatjaNeural', sys: 'de-DE' },
+    es: { edge: 'es-ES-ElviraNeural', sys: 'es-ES' },
+    ru: { edge: 'ru-RU-SvetlanaNeural', sys: 'ru-RU' },
+    ar: { edge: 'ar-SA-ZariyahNeural', sys: 'ar-SA' }
+  };
+
+  function currentLangKey() {
+    const lang = String((currentModalItem && currentModalItem.lang) || '').toLowerCase();
+    const key = lang.slice(0, 2);
+    return VOICE_MAP[key] ? key : 'zh';
+  }
+
+  // voice 为 'auto'/空/旧默认值 'zh-CN' 时，按当前文章语言自动选音色
+  function ttsVoiceFor(tts, engine) {
+    const pref = (tts && tts.voice) || 'auto';
+    if (pref && pref !== 'auto' && pref !== 'zh-CN') return pref;
+    const map = VOICE_MAP[currentLangKey()] || VOICE_MAP.zh;
+    return engine === 'system' ? map.sys : map.edge;
+  }
+
+  function speakViaSystem(text, onDone) {
+    const tts = settings.tts || {};
+    try {
+      const u = new SpeechSynthesisUtterance(text);
+      u.lang = ttsVoiceFor(tts, 'system');
+      if (tts.rate) u.rate = Math.max(0.5, Math.min(2, Number(tts.rate) || 1));
+      u.onend = onDone;
+      u.onerror = onDone;
+      speechSynthesis.speak(u);
+    } catch (_) { onDone(); }
+  }
+
+  function speakPlayBase64(b64, onDone) {
+    if (!ttsState.playing) return;
+    const gen = ttsGen;
+    const audio = new Audio('data:audio/mp3;base64,' + b64);
+    ttsState.audio = audio;
+    audio.onended = onDone;
+    audio.onerror = onDone;
+    audio.play().catch(onDone);
+    if (gen !== ttsGen) { try { audio.pause(); } catch (_) {} }
+  }
+
+  function speakTextNode(node, onDone) {
+    const text = (node.textContent || '').trim().slice(0, 1200);
+    if (!text) { onDone(); return; }
+    const tts = settings.tts || {};
+    const engine = ttsEngine();
+
+    if (engine === 'edge') {
+      if (!window.electronAPI || !window.electronAPI.ttsEdge) { speakViaSystem(text, onDone); return; }
+      const gen = ttsGen;
+      window.electronAPI.ttsEdge({ text, voice: ttsVoiceFor(tts, engine), rate: tts.rate || 1 }).then(r => {
+        if (gen !== ttsGen || !ttsState.playing) return; // 已停止：丢弃在途结果
+        if (r && r.ok && r.audio) {
+          speakPlayBase64(r.audio, onDone);
+        } else {
+          showToast('Edge 语音不可用，已回落系统语音');
+          settings.tts = settings.tts || {};
+          settings.tts.provider = 'system';
+          speakViaSystem(text, onDone);
+        }
+      }).catch(() => {
+        if (gen !== ttsGen || !ttsState.playing) return;
+        settings.tts = settings.tts || {};
+        settings.tts.provider = 'system';
+        speakViaSystem(text, onDone);
+      });
+      return;
+    }
+
+    if (engine === 'cloud') {
+      if (!window.electronAPI || !window.electronAPI.ttsCloud) { speakViaSystem(text, onDone); return; }
+      const llm = settings.llm || {};
+      window.electronAPI.ttsCloud({
+        apiKey: llm.apiKey, baseUrl: llm.baseUrl, model: 'tts-1', voice: tts.voice || 'alloy', text
+      }).then(r => {
+        if (r && r.ok && r.audio) {
+          speakPlayBase64(r.audio, onDone);
+        } else {
+          showToast('云端朗读失败，已回落系统语音');
+          settings.tts.provider = 'system';
+          speakViaSystem(text, onDone);
+        }
+      }).catch(() => {
+        settings.tts.provider = 'system';
+        speakViaSystem(text, onDone);
+      });
+      return;
+    }
+
+    speakViaSystem(text, onDone);
+  }
+
+  function stopTtsVoice() {
+    ttsGen++;
+    try { speechSynthesis.cancel(); } catch (_) {}
+    if (ttsState.audio) {
+      try {
+        ttsState.audio.pause();
+        ttsState.audio.removeAttribute('src');
+        ttsState.audio.load();
+      } catch (_) {}
+      ttsState.audio = null;
+    }
+    // 兜底：暂停页面上所有可能残留的音频元素
+    document.querySelectorAll('audio').forEach(a => { try { a.pause(); } catch (_) {} });
+  }
+
+  // 句级朗读序列：优先复用翻译行（每行即一句），否则按段落拆句
+  function collectSpeechSegments() {
+    const root = el('modal-content');
+    if (!root) return [];
+    const rows = Array.from(root.querySelectorAll('.trans-row'));
+    if (rows.length) {
+      return rows.map(r => {
+        const src = r.querySelector('.trans-src');
+        const dst = r.querySelector('.trans-dst');
+        return {
+          node: r,
+          text: (src && src.textContent || '').trim(),
+          dst: (dst && dst.textContent || '').trim()
+        };
+      }).filter(x => x.text.length > 1);
+    }
+    const paras = Array.from(root.querySelectorAll('p, h2, h3, h4, blockquote, li'))
+      .filter(n => (n.textContent || '').trim().length >= 8 && !n.querySelector('p, li'));
+    const out = [];
+    for (const p of paras) {
+      const text = (p.textContent || '').replace(/\s+/g, ' ').trim();
+      for (const s of splitSentences(text)) out.push({ node: p, text: s, dst: '' });
+    }
+    return out;
+  }
+
+  function updateTtsBar() {
+    const bar = el('tts-bar');
+    if (!bar) return;
+    const s = ttsState;
+    if (!s.playing) { bar.classList.add('hidden'); return; }
+    bar.classList.remove('hidden');
+    const seg = s.segs[s.idx] || null;
+    const srcEl = el('tts-caption-src');
+    const dstEl = el('tts-caption-dst');
+    if (srcEl) srcEl.textContent = seg ? seg.text : '';
+    if (dstEl) {
+      const show = state.ttsShowDst !== false && seg && seg.dst;
+      dstEl.textContent = show ? seg.dst : '';
+      dstEl.classList.toggle('hidden', !show);
+    }
+    const toggle = el('tts-toggle');
+    if (toggle) toggle.textContent = s.paused ? '▶' : '⏸';
+  }
+
+  function speakCurrentSentence() {
+    const s = ttsState;
+    if (!s.playing) return;
+    if (s.idx >= s.segs.length) { stopSpeak(); return; }
+    const seg = s.segs[s.idx];
+    if (!seg || !seg.text) { s.idx++; speakCurrentSentence(); return; }
+    document.querySelectorAll('.tts-active').forEach(n => n.classList.remove('tts-active'));
+    if (seg.node) {
+      seg.node.classList.add('tts-active');
+      try { seg.node.scrollIntoView({ block: 'center', behavior: 'smooth' }); } catch (_) {}
+    }
+    updateTtsBar();
+    const startedAt = s.idx;
+    speakTextNode({ textContent: seg.text }, () => {
+      if (!ttsState.playing || ttsState.idx !== startedAt) return;
+      ttsState.idx++;
+      speakCurrentSentence();
+    });
+  }
+
   function speakCurrentArticle() {
     if (!currentModalItem) return;
-    const text = (currentModalItem.title || '') + '。' + FeedParser.stripHtml(currentModalItem.content || currentModalItem.summary || '').trim();
-    speak(text.slice(0, 3000));
+    if (ttsState.playing) {
+      // 播放中：切换暂停 / 继续
+      if (ttsState.paused) {
+        try { speechSynthesis.resume(); } catch (_) {}
+        ttsState.paused = false;
+      } else {
+        try { speechSynthesis.pause(); } catch (_) {}
+        ttsState.paused = true;
+      }
+      updateTtsBar();
+      updateSpeakButton();
+      return;
+    }
+    const segs = collectSpeechSegments();
+    if (!segs.length) { showToast('没有可朗读的正文'); return; }
+    ttsState.segs = segs;
+    ttsState.idx = 0;
+    ttsState.playing = true;
+    ttsState.paused = false;
+    document.body.classList.add('tts-running');
+    updateTtsBar();
+    updateSpeakButton();
+    speakCurrentSentence();
   }
-  function stopSpeak() { try { speechSynthesis.cancel(); } catch (_) {} }
+
+  function stopSpeak() {
+    ttsState.playing = false;
+    ttsState.paused = false;
+    ttsState.idx = -1;
+    ttsState.segs = [];
+    stopTtsVoice();
+    document.querySelectorAll('.tts-active').forEach(n => n.classList.remove('tts-active'));
+    document.body.classList.remove('tts-running');
+    updateTtsBar();
+    updateSpeakButton();
+  }
+
+  function updateSpeakButton() {
+    const btn = el('modal-speak');
+    if (!btn) return;
+    if (!ttsState.playing) { btn.textContent = '朗读'; return; }
+    btn.textContent = ttsState.paused ? '继续' : '暂停';
+  }
+
+  // ---------- 当前新闻定位识别 ----------
+  async function identifyCurrentArticle() {
+    if (!currentModalItem) return;
+    const it = currentModalItem;
+    const key = Store.dedupeKey(it);
+    const btn = el('modal-geo');
+    if (btn) { btn.disabled = true; btn.textContent = '定位中…'; }
+    try {
+      let r = Geo.detect(it);
+      if ((!r || !r.iso2) && geoAiReady() && window.electronAPI && window.electronAPI.geoAiStart) {
+        const llm = settings.llm || {};
+        const res = await window.electronAPI.geoAiStart({
+          items: [{
+            k: key,
+            t: String(it.title || '').slice(0, 160),
+            s: Geo.stripHtml(it.summary || it.content || '').slice(0, 100)
+          }],
+          provider: llm.provider,
+          apiKey: llm.apiKey,
+          baseUrl: llm.baseUrl,
+          model: llm.model
+        });
+        if (res && res.ok && res.results && res.results[key]) r = res.results[key];
+      }
+      if (!r || !r.iso2) { showToast('未能识别事发地（可在设置中启用 AI 提高识别率）'); return; }
+      const name = Geo.countryName(r.iso2);
+      const city = r.cityZh ? (' · ' + r.cityZh) : '';
+      const by = r.by === 'ai' ? 'AI' : '规则';
+      showToast('📍 ' + name + city + '（' + by + '）');
+      // 写入地图缓存，地图页直接复用
+      const dk = Store.geoDateKey(it.timestamp);
+      await Store.saveGeoCache(dk, {
+        [key]: { iso2: r.iso2, confidence: r.confidence || 'medium', by: r.by || 'rule' }
+      }, r.by === 'ai' ? 'ai' : 'rule');
+      const meta = el('modal-meta');
+      if (meta) {
+        let tag = meta.querySelector('.geo-tag');
+        if (!tag) {
+          tag = document.createElement('span');
+          tag.className = 'geo-tag';
+          meta.appendChild(tag);
+        }
+        tag.textContent = '📍 ' + name + city;
+      }
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '定位'; }
+    }
+  }
+
+  // 「修正事发地」弹层：手动结果优先级最高，AI 与规则都不会覆盖
+  function openGeoFixPop(anchor) {
+    if (!currentModalItem) return;
+    const key = Store.dedupeKey(currentModalItem);
+    let pop = el('geo-fix-pop');
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = 'geo-fix-pop';
+      pop.className = 'geo-fix-pop hidden';
+      document.body.appendChild(pop);
+    }
+    const countries = (window.Geo && window.Geo.listCountries) ? window.Geo.listCountries() : [];
+    let html = '<div class="gfx-head">修正事发地</div>' +
+      '<input id="gfx-search" class="gfx-search" placeholder="搜索国家…" />' +
+      '<div class="gfx-list">';
+    for (const c of countries) {
+      html += '<button class="gfx-item" data-iso="' + c.iso2 + '" data-name="' + esc(c.name) + '">' + esc(c.name) + '</button>';
+    }
+    html += '</div>';
+    pop.innerHTML = html;
+
+    const rect = anchor.getBoundingClientRect();
+    const pw = 280;
+    pop.style.width = pw + 'px';
+    pop.style.left = Math.max(12, Math.min(window.innerWidth - pw - 12, rect.left - pw / 2)) + 'px';
+    pop.style.top = Math.min(window.innerHeight - 340, rect.bottom + 6) + 'px';
+    pop.classList.remove('hidden');
+
+    const search = pop.querySelector('#gfx-search');
+    search.value = '';
+    search.addEventListener('input', () => {
+      const q = search.value.trim().toLowerCase();
+      pop.querySelectorAll('.gfx-item').forEach(b => {
+        const hit = !q ||
+          (b.dataset.name || '').toLowerCase().includes(q) ||
+          (b.dataset.iso || '').toLowerCase().includes(q);
+        b.style.display = hit ? '' : 'none';
+      });
+    });
+
+    pop.querySelectorAll('.gfx-item').forEach(b => {
+      b.addEventListener('click', async () => {
+        const iso2 = b.dataset.iso;
+        settings.geoCorrections = settings.geoCorrections || {};
+        settings.geoCorrections[key] = iso2;
+        await Store.saveSettings(settings);
+        const name = Geo.countryName(iso2);
+        anchor.textContent = '📍 ' + name;
+        pop.classList.add('hidden');
+        showToast('已修正为 ' + name);
+        if (state.page === 'map') renderGeoMap();
+      });
+    });
+  }
+
   function toggleImmersive() {
     const modal = el('article-modal');
     if (!modal) return;
@@ -2496,6 +4050,96 @@
       state.favTab = b.dataset.favtab || 'news';
       renderFavorites();
     });
+    // 事件地图：时间范围切换 / 重新识别
+    const mapTabs = el('map-range-tabs');
+    if (mapTabs) mapTabs.addEventListener('click', (e) => {
+      const b = e.target.closest('.seg-btn');
+      if (!b) return;
+      state.geoRange = parseInt(b.dataset.range, 10) || 7;
+      mapTabs.querySelectorAll('.seg-btn').forEach(x => x.classList.toggle('active', x === b));
+      renderGeoMap();
+    });
+    const mapReBtn = el('map-reidentify-btn');
+    if (mapReBtn) mapReBtn.addEventListener('click', async () => {
+      await Store.clearGeoCache();
+      // 清空后若已配置 LLM，直接按 AI 模式重跑（否则仍只跑规则，用户会误以为 AI 没工作）
+      if (geoAiReady() && state.geoSource !== 'ai') {
+        state.geoSource = 'ai';
+        settings.geoSource = 'ai';
+        syncGeoSourceTabs();
+        persistSettings('识别来源已切换为 AI');
+        showToast('已清空识别缓存，正在用 AI 重新识别');
+      } else {
+        showToast('已清空识别缓存，正在重新识别');
+      }
+      renderGeoMap();
+    });
+    // 地图形态切换（矩阵 / 轮廓）
+    const mapModeTabs = el('map-mode-tabs');
+    if (mapModeTabs) mapModeTabs.addEventListener('click', (e) => {
+      const b = e.target.closest('.seg-btn');
+      if (!b) return;
+      state.geoMode = b.dataset.mode || 'matrix';
+      mapModeTabs.querySelectorAll('.seg-btn').forEach(x => x.classList.toggle('active', x === b));
+      renderGeoMap();
+    });
+    // 识别来源切换（规则 / AI）
+    const mapSourceTabs = el('map-source-tabs');
+    if (mapSourceTabs) mapSourceTabs.addEventListener('click', async (e) => {
+      const b = e.target.closest('.seg-btn');
+      if (!b) return;
+      const src = b.dataset.source || 'rule';
+      if (src === 'ai') {
+        if (!geoAiReady()) { showToast('请先在「设置 → 智能助手」启用并填写 LLM'); return; }
+        if (!(settings.geoAi && settings.geoAi.ack)) {
+          const ok = confirm('AI 识别会把新闻标题与摘要发送到你配置的 LLM 服务，用于判断事发地。\n是否继续？');
+          if (!ok) return;
+          settings.geoAi = settings.geoAi || {};
+          settings.geoAi.ack = true;
+          await Store.saveSettings(settings);
+        }
+      }
+      state.geoSource = src;
+      settings.geoSource = src;
+      persistSettings(src === 'ai' ? '识别来源已切换为 AI' : '识别来源已切换为规则');
+      mapSourceTabs.querySelectorAll('.seg-btn').forEach(x => x.classList.toggle('active', x === b));
+      renderGeoMap();
+    });
+    // 着色维度切换（热度 / 事件类型）
+    const mapColorTabs = el('map-color-tabs');
+    if (mapColorTabs) mapColorTabs.addEventListener('click', (e) => {
+      const b = e.target.closest('.seg-btn');
+      if (!b) return;
+      state.geoColorBy = b.dataset.color || 'heat';
+      mapColorTabs.querySelectorAll('.seg-btn').forEach(x => x.classList.toggle('active', x === b));
+      renderGeoMap();
+    });
+    // 右侧事件列表：未定位 / 当前地区
+    const mapListTabs = el('map-list-tabs');
+    if (mapListTabs) mapListTabs.addEventListener('click', (e) => {
+      const b = e.target.closest('.seg-btn');
+      if (!b) return;
+      state.mapListTab = b.dataset.list || 'unlocated';
+      renderMapSide();
+    });
+    // 列表 / 卡片切换
+    const mapListModeBtn = el('map-list-mode-btn');
+    if (mapListModeBtn) mapListModeBtn.addEventListener('click', () => {
+      state.mapListMode = state.mapListMode === 'cards' ? 'list' : 'cards';
+      mapListModeBtn.textContent = state.mapListMode === 'cards' ? '卡片' : '列表';
+      mapListModeBtn.classList.toggle('active', state.mapListMode === 'cards');
+      renderMapSide();
+    });
+    // 右侧列表置顶开关
+    const mapPinBtn = el('map-pin-btn');
+    if (mapPinBtn) {
+      mapPinBtn.classList.toggle('active', state.mapPin !== false);
+      mapPinBtn.addEventListener('click', () => {
+        state.mapPin = state.mapPin === false;
+        mapPinBtn.classList.toggle('active', state.mapPin !== false);
+        renderMapSide();
+      });
+    }
     const markAllReadBtn = el('mark-all-read-btn');
     if (markAllReadBtn) markAllReadBtn.addEventListener('click', markAllRead);
     const clearFavsBtn = el('clear-favs-btn');
@@ -2609,6 +4253,137 @@
     bindAutoSave('set-llm-brief-auto', '简报设置已保存');
     bindAutoSave('set-tts-provider', '语音设置已保存');
     bindAutoSave('set-tts-voice', '语音设置已保存');
+    bindAutoSave('set-translate-strict', '翻译设置已保存');
+    // Piper 安装引导
+    const piperDirBtn = el('piper-open-dir');
+    if (piperDirBtn) piperDirBtn.addEventListener('click', async () => {
+      if (!window.electronAPI || !window.electronAPI.piperOpenDir) return;
+      const r = await window.electronAPI.piperOpenDir();
+      if (r && r.ok) showToast('已打开安装目录');
+    });
+    const piperRecheck = el('piper-recheck');
+    if (piperRecheck) piperRecheck.addEventListener('click', refreshPiperStatus);
+    document.querySelectorAll('.piper-links a[data-url]').forEach(a => {
+      a.addEventListener('click', (e) => {
+        e.preventDefault();
+        if (window.electronAPI && window.electronAPI.openExternal) window.electronAPI.openExternal(a.dataset.url);
+      });
+    });
+    // 地图 AI 识别：主进程推送进度
+    if (window.electronAPI && window.electronAPI.onGeoAiProgress) {
+      window.electronAPI.onGeoAiProgress((d) => updateMapProgress(d));
+    }
+    const mapProgressStop = el('map-progress-stop');
+    if (mapProgressStop) mapProgressStop.addEventListener('click', () => {
+      if (window.electronAPI && window.electronAPI.geoAiStop) {
+        window.electronAPI.geoAiStop();
+        showToast('已请求取消识别');
+      }
+    });
+
+    // 朗读播放条
+    const ttsPrev = el('tts-prev');
+    if (ttsPrev) ttsPrev.addEventListener('click', () => {
+      if (!ttsState.playing) return;
+      stopTtsVoice();
+      ttsState.idx = Math.max(0, ttsState.idx - 1);
+      ttsState.paused = false;
+      speakCurrentSentence();
+    });
+    const ttsNext = el('tts-next');
+    if (ttsNext) ttsNext.addEventListener('click', () => {
+      if (!ttsState.playing) return;
+      stopTtsVoice();
+      ttsState.idx = Math.min(ttsState.segs.length - 1, ttsState.idx + 1);
+      ttsState.paused = false;
+      speakCurrentSentence();
+    });
+    const ttsToggle = el('tts-toggle');
+    if (ttsToggle) ttsToggle.addEventListener('click', () => speakCurrentArticle());
+    const ttsRate = el('tts-rate');
+    if (ttsRate) {
+      ttsRate.value = String((settings.tts && settings.tts.rate) || 1);
+      ttsRate.addEventListener('change', () => {
+        settings.tts = settings.tts || {};
+        settings.tts.rate = Number(ttsRate.value) || 1;
+        persistSettings('朗读倍速已保存');
+      });
+    }
+    const ttsCap = el('tts-caption-toggle');
+    if (ttsCap) {
+      ttsCap.classList.toggle('active', state.ttsShowDst !== false);
+      ttsCap.addEventListener('click', () => {
+        state.ttsShowDst = state.ttsShowDst === false;
+        ttsCap.classList.toggle('active', state.ttsShowDst !== false);
+        updateTtsBar();
+      });
+    }
+    const ttsCollapse = el('tts-collapse');
+    if (ttsCollapse) ttsCollapse.addEventListener('click', () => {
+      const bar = el('tts-bar');
+      if (bar) bar.classList.toggle('collapsed');
+    });
+    const ttsClose = el('tts-close');
+    if (ttsClose) ttsClose.addEventListener('click', stopSpeak);
+
+    // 点击空白关闭浮层（引用卡片 / 事发地修正）
+    document.addEventListener('click', (e) => {
+      const cite = el('cite-pop');
+      if (cite && !cite.classList.contains('hidden') &&
+        !cite.contains(e.target) && !e.target.closest('.cite-btn')) {
+        cite.classList.add('hidden');
+      }
+      const fix = el('geo-fix-pop');
+      if (fix && !fix.classList.contains('hidden') &&
+        !fix.contains(e.target) && !e.target.closest('.geo-tag')) {
+        fix.classList.add('hidden');
+      }
+    });
+
+    // 简报页
+    const briefNew = el('brief-new');
+    if (briefNew) briefNew.addEventListener('click', generateBrief);
+    const briefCopy = el('brief-copy');
+    if (briefCopy) briefCopy.addEventListener('click', () => {
+      if (!briefCurrent) return;
+      navigator.clipboard.writeText(briefCurrent.content || '')
+        .then(() => showToast('已复制 Markdown'))
+        .catch(() => showToast('复制失败'));
+    });
+    const briefExport = el('brief-export');
+    if (briefExport) briefExport.addEventListener('click', async () => {
+      if (!briefCurrent) return;
+      if (!window.electronAPI || !window.electronAPI.exportPdf) { showToast('仅桌面版支持导出'); return; }
+      showToast('正在生成 PDF…');
+      const html = buildBriefPrintHtml(briefCurrent);
+      const r = await window.electronAPI.exportPdf({ html, name: briefCurrent.title || 'brief' });
+      if (r && r.ok) showToast('已导出 PDF');
+      else showToast('导出失败：' + ((r && r.reason) || '未知错误'));
+    });
+    const briefDelete = el('brief-delete');
+    if (briefDelete) briefDelete.addEventListener('click', async () => {
+      if (!briefCurrent) return;
+      if (!confirm('删除这条简报？')) return;
+      await Store.deleteBrief(briefCurrent.id);
+      briefCurrent = null;
+      renderBriefPage();
+      showToast('已删除');
+    });
+    // 设置页分组导航（常规 / 信源 / 智能助手 / 语音 / 地图 / 存储 / 网络）
+    const settingsNav = el('settings-nav');
+    if (settingsNav) {
+      settingsNav.addEventListener('click', (e) => {
+        const b = e.target.closest('.settings-nav-item');
+        if (!b) return;
+        const sec = b.dataset.sec;
+        settingsNav.querySelectorAll('.settings-nav-item').forEach(x => x.classList.toggle('active', x === b));
+        document.querySelectorAll('.settings-sec').forEach(s => {
+          s.classList.toggle('hidden', s.dataset.sec !== sec);
+        });
+        const content = el('settings-content');
+        if (content) content.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      });
+    }
     bindAutoSave('set-rsshub-base', 'RSSHub 设置已保存');
     el('set-fever-enabled').addEventListener('change', () => {
       persistSettings('Fever 设置已保存');
@@ -2617,10 +4392,25 @@
     // 简报 / 翻译 / 朗读 / 沉浸阅读
     const briefBtn = el('brief-btn');
     if (briefBtn) briefBtn.addEventListener('click', generateBrief);
-    const transBtn = el('modal-translate');
-    if (transBtn) transBtn.addEventListener('click', translateCurrentArticle);
+    const transTabs = el('modal-trans-tabs');
+    if (transTabs) transTabs.addEventListener('click', (e) => {
+      const b = e.target.closest('.seg-btn');
+      if (!b) return;
+      onTransTabClick(b.dataset.tview);
+    });
     const speakBtn = el('modal-speak');
     if (speakBtn) speakBtn.addEventListener('click', speakCurrentArticle);
+    const geoBtn = el('modal-geo');
+    if (geoBtn) geoBtn.addEventListener('click', identifyCurrentArticle);
+    const modalMeta = el('modal-meta');
+    if (modalMeta && !modalMeta.dataset.geoFixBound) {
+      modalMeta.dataset.geoFixBound = '1';
+      modalMeta.addEventListener('click', (e) => {
+        const tag = e.target.closest('.geo-tag');
+        if (!tag) return;
+        openGeoFixPop(tag);
+      });
+    }
     const stopSpeakBtn = el('modal-stop-speak');
     if (stopSpeakBtn) stopSpeakBtn.addEventListener('click', stopSpeak);
     const immersiveBtn = el('modal-immersive');
@@ -2678,16 +4468,25 @@
       state.sourceSettingsSearch = e.target.value;
       applySourceSettingsSearch();
     });
-    el('set-sources-enable').addEventListener('click', () => {
-      el('settings-sources').querySelectorAll('.set-src-row input[type="checkbox"]').forEach(cb => { cb.checked = true; });
+    // 批量操作只作用于「当前可见行」：搜索时即为搜索结果，未搜索时为全部
+    const batchToggleSources = (on) => {
+      const box = el('settings-sources');
+      if (!box) return;
+      const q = (state.sourceSettingsSearch || '').trim();
+      const rows = Array.from(box.querySelectorAll('.set-src-row'))
+        .filter(r => !r.classList.contains('hidden-by-search'));
+      rows.forEach(r => {
+        const cb = r.querySelector('input[type="checkbox"]');
+        if (cb) cb.checked = on;
+      });
       updateSourceSettingsCount();
-      persistSettings('已批量启用信源');
-    });
-    el('set-sources-disable').addEventListener('click', () => {
-      el('settings-sources').querySelectorAll('.set-src-row input[type="checkbox"]').forEach(cb => { cb.checked = false; });
-      updateSourceSettingsCount();
-      persistSettings('已批量禁用信源');
-    });
+      const act = on ? '启用' : '禁用';
+      persistSettings(q
+        ? ('已' + act + '搜索结果 ' + rows.length + ' 个信源')
+        : ('已批量' + act + '全部信源'));
+    };
+    el('set-sources-enable').addEventListener('click', () => batchToggleSources(true));
+    el('set-sources-disable').addEventListener('click', () => batchToggleSources(false));
     // 缓存统计与清理
     el('clear-images').addEventListener('click', async () => {
       await window.electronAPI.storage.clearImageCache();
@@ -2698,6 +4497,11 @@
       await window.electronAPI.storage.clearAllCaches();
       el('cache-clear-result').textContent = '已清理全部缓存（含图片）✓';
       state.news = await Store.loadCachedNews(); resetAndRenderNews(); renderCalendar();
+      await refreshCacheStats();
+    });
+    el('clear-translate').addEventListener('click', async () => {
+      await Store.clearTranslate();
+      el('cache-clear-result').textContent = '已清除译文缓存 ✓';
       await refreshCacheStats();
     });
     el('refresh-stats').addEventListener('click', refreshCacheStats);
@@ -2827,6 +4631,7 @@
 
   // ---------- 启动 ----------
   async function init() {
+    state.geoSource = settings.geoSource || 'rule';
     settings = await Store.loadSettings();
     Store.setSettings(settings); // 同步窗口配置给数据层
     // 应用新闻获取模式（并发数 + 条件请求）到数据层

@@ -56,6 +56,9 @@
       watchedSources: [],          // 重点关注信源 id 列表
       sourceUserTags: {},          // 信源自定义标签：sourceId -> [tag]
       sourcePaid: {},              // 信源是否付费：sourceId -> true
+      geoCorrections: {},          // 事件地图人工纠正：dedupeKey -> iso2
+      geoAi: { enabled: false, mode: 'supplement', ack: false }, // 事件地图 AI 识别（补盲/全量）
+      translateStrict: true,       // 术语严格模式（命中的标准术语强制使用）
       proxyPrefix: '',             // 自定义 CORS 代理前缀（空=内置 allorigins）；格式如 https://your-proxy/raw?url=
       watchlist: [],               // 订阅关键词列表：命中的新新闻触发系统通知
       rules: [],                   // 自动规则列表：{ id, pattern, field, action, enabled }
@@ -68,8 +71,9 @@
         briefAuto: false           // 启动时自动生成每日简报
       },
       tts: {                       // 朗读语音源
-        provider: 'system',        // 'system'(Web Speech) | 'cloud'(LLM 服务商 TTS)
-        voice: 'zh-CN'
+        provider: 'edge',          // 'edge'(微软免费) | 'system'(Web Speech) | 'cloud'(OpenAI TTS)
+        voice: 'auto',             // 'auto' 按文章语言自动选；也可指定 Edge 音色 ID
+        rate: 1
       },
       fever: {                     // Fever API 只读接口（供第三方客户端读取）
         enabled: false,
@@ -90,6 +94,7 @@
         provider: 'tencent',       // tencent（应用内代理）/ 用户自有 key 时填 below
         apiKey: '',
         mapStyleId: '',            // 可选：腾讯/高德控制台个性化样式 ID
+        geoSource: 'rule',         // 识别来源：rule / ai（持久化，重启后保持；AI 结果缓存始终复用）
         dailyCount: 0,
         date: ''
       }
@@ -269,10 +274,174 @@
     await global.electronAPI.storage.deleteDir('cache', true);
     // 连带清理已下载的在线文档（PDF 等），避免清理缓存后仍占用磁盘
     try { await global.electronAPI.clearDownloads(); } catch (_) { /* ignore */ }
+    // 事件地图识别缓存也属于可重建缓存
+    try { await clearGeoCache(); } catch (_) { /* ignore */ }
+    // 全文译文缓存（可重翻，属于可清理缓存）
+    try { await clearTranslate(); } catch (_) { /* ignore */ }
   }
   async function clearDownloads() {
     if (!isElectron) return { ok: true, count: 0 };
     try { return await global.electronAPI.clearDownloads(); } catch (_) { return { ok: false }; }
+  }
+
+  // ---------- 事件地图缓存（规则模式；按天分片 + 7 天 TTL） ----------
+  const GEO_DIR = 'geo';
+  const GEO_KEEP_DAYS = 7;
+  const GEO_FILE_RE = /^geo_(rule|ai)_(\d{4}-\d{2}-\d{2})\.json$/;
+
+  function geoDateKey(ts) {
+    const d = ts ? new Date(ts) : new Date();
+    const p = n => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  }
+
+  async function loadGeoCache(days, mode) {
+    if (!isElectron) return {};
+    const keep = days || GEO_KEEP_DAYS;
+    const want = mode === 'ai' ? 'ai' : 'rule';
+    try {
+      const files = await global.electronAPI.storage.list(GEO_DIR);
+      const cutoff = Date.now() - keep * 86400000;
+      const merged = {};
+      for (const f of files || []) {
+        const m = GEO_FILE_RE.exec(f);
+        if (!m || m[1] !== want) continue;
+        if (new Date(m[2] + 'T00:00:00').getTime() < cutoff) continue;
+        const raw = await global.electronAPI.storage.read(GEO_DIR + '/' + f);
+        if (!raw) continue;
+        try {
+          const obj = JSON.parse(raw);
+          if (obj && obj.items) Object.assign(merged, obj.items);
+        } catch (_) { /* ignore */ }
+      }
+      return merged;
+    } catch (_) { return {}; }
+  }
+
+  async function saveGeoCache(dateKey, items, mode) {
+    if (!isElectron) return false;
+    try {
+      const prefix = mode === 'ai' ? 'geo_ai_' : 'geo_rule_';
+      const file = GEO_DIR + '/' + prefix + dateKey + '.json';
+      // 先读旧内容再合并，避免单条写入覆盖同一天的其他识别结果
+      let existing = {};
+      try {
+        const raw = await global.electronAPI.storage.read(file);
+        if (raw) {
+          const obj = JSON.parse(raw);
+          if (obj && obj.items) existing = obj.items;
+        }
+      } catch (_) { /* 首次写入或文件损坏，按空处理 */ }
+      const merged = Object.assign({}, existing, items);
+      const ok = await global.electronAPI.storage.write(
+        file,
+        JSON.stringify({ version: 1, date: dateKey, mode: mode === 'ai' ? 'ai' : 'rule', items: merged })
+      );
+      return !!ok;
+    } catch (_) { return false; }
+  }
+
+  async function pruneGeoCache(days) {
+    if (!isElectron) return 0;
+    const keep = days || GEO_KEEP_DAYS;
+    try {
+      const files = await global.electronAPI.storage.list(GEO_DIR);
+      const cutoff = Date.now() - keep * 86400000;
+      let removed = 0;
+      for (const f of files || []) {
+        const m = GEO_FILE_RE.exec(f);
+        if (!m) continue;
+        if (new Date(m[2] + 'T00:00:00').getTime() < cutoff) {
+          await global.electronAPI.storage.deleteFile(GEO_DIR + '/' + f);
+          removed++;
+        }
+      }
+      return removed;
+    } catch (_) { return 0; }
+  }
+
+  async function clearGeoCache() {
+    if (!isElectron) return false;
+    try { await global.electronAPI.storage.deleteDir(GEO_DIR, true); return true; }
+    catch (_) { return false; }
+  }
+
+  // ---------- 译文缓存（全文翻译；属于可清理缓存） ----------
+  const TRANS_DIR = 'translate';
+
+  // 轻量哈希（djb2 + 长度），用于把链接映射为文件名
+  function hashKey(s) {
+    const str = String(s || '');
+    let h = 5381;
+    for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+    return (h >>> 0).toString(36) + '-' + str.length.toString(36);
+  }
+
+  async function loadTranslate(key) {
+    if (!isElectron || !key) return null;
+    try {
+      const raw = await global.electronAPI.storage.read(TRANS_DIR + '/' + key + '.json');
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      return obj && Array.isArray(obj.segments) ? obj : null;
+    } catch (_) { return null; }
+  }
+
+  async function saveTranslate(key, data) {
+    if (!isElectron || !key) return false;
+    try {
+      const ok = await global.electronAPI.storage.write(
+        TRANS_DIR + '/' + key + '.json',
+        JSON.stringify(Object.assign({ v: 1, ts: Date.now() }, data))
+      );
+      return !!ok;
+    } catch (_) { return false; }
+  }
+
+  async function clearTranslate() {
+    if (!isElectron) return false;
+    try { await global.electronAPI.storage.deleteDir(TRANS_DIR, true); return true; }
+    catch (_) { return false; }
+  }
+
+  // ---------- 简报存储 ----------
+  const BRIEF_DIR = 'briefs';
+
+  async function saveBrief(brief) {
+    if (!isElectron || !brief || !brief.id) return false;
+    try {
+      const ok = await global.electronAPI.storage.write(
+        BRIEF_DIR + '/' + brief.id + '.json',
+        JSON.stringify(brief)
+      );
+      return !!ok;
+    } catch (_) { return false; }
+  }
+
+  async function loadBriefs() {
+    if (!isElectron) return [];
+    try {
+      const files = await global.electronAPI.storage.list(BRIEF_DIR);
+      const out = [];
+      for (const f of files || []) {
+        if (!/\.json$/.test(f)) continue;
+        const raw = await global.electronAPI.storage.read(BRIEF_DIR + '/' + f);
+        if (!raw) continue;
+        try {
+          const b = JSON.parse(raw);
+          if (b && b.id && b.content) out.push(b);
+        } catch (_) { /* ignore */ }
+      }
+      return out.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+    } catch (_) { return []; }
+  }
+
+  async function deleteBrief(id) {
+    if (!isElectron || !id) return false;
+    try {
+      await global.electronAPI.storage.deleteFile(BRIEF_DIR + '/' + id + '.json');
+      return true;
+    } catch (_) { return false; }
   }
   async function downloadsInfo() {
     if (!isElectron) return { count: 0, bytes: 0 };
@@ -454,6 +623,9 @@
     loadSourceHealth, recordSourceHealth,
     loadTags, saveTags,
     clearDownloads, downloadsInfo,
+    geoDateKey, loadGeoCache, saveGeoCache, pruneGeoCache, clearGeoCache,
+    hashKey, loadTranslate, saveTranslate, clearTranslate,
+    saveBrief, loadBriefs, deleteBrief,
     recordGeoCall, getGeoUsage
   };
 

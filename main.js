@@ -727,7 +727,7 @@ app.whenReady().then(() => {
   });
 
   // ---------- LLM 对话（OpenAI 兼容 / Ollama） ----------
-  ipcMain.handle('llm-chat', async (event, opts) => {
+  async function llmChatMain(opts) {
     opts = opts || {};
     try {
       const provider = opts.provider === 'ollama' ? 'ollama' : 'openai';
@@ -755,7 +755,116 @@ app.whenReady().then(() => {
       writeLog('warn', 'llm-chat failed: ' + (e && e.message));
       return { ok: false, reason: e && e.message };
     }
+  }
+
+  ipcMain.handle('llm-chat', async (event, opts) => llmChatMain(opts));
+
+  // ---------- 地图 AI 识别（主进程后台任务：切页/重渲染不中断） ----------
+  let geoAiTask = null;
+
+  function geoAiSnapshot() {
+    if (!geoAiTask) return null;
+    const t = geoAiTask;
+    return { id: t.id, total: t.total, done: t.done, ok: t.ok, fail: t.fail, running: t.running };
+  }
+
+  ipcMain.handle('geo-ai-start', async (event, opts) => {
+    opts = opts || {};
+    if (geoAiTask && geoAiTask.running) return { ok: false, reason: '已有识别任务在运行' };
+    const items = Array.isArray(opts.items) ? opts.items : [];
+    if (!items.length) return { ok: false, reason: '没有需要识别的条目' };
+
+    const task = {
+      id: 'g' + Date.now(),
+      total: items.length, done: 0, ok: 0, fail: 0,
+      running: true, cancelled: false,
+      results: {}, errors: []
+    };
+    geoAiTask = task;
+
+    const BATCH = 20;
+    const CONCURRENCY = 3;
+    const queue = [];
+    for (let i = 0; i < items.length; i += BATCH) queue.push(items.slice(i, i + BATCH));
+
+    const sender = event.sender;
+    const push = () => {
+      if (!sender || sender.isDestroyed()) return;
+      sender.send('geo-ai-progress', geoAiSnapshot());
+    };
+    push();
+
+    const systemPrompt = '你是新闻地理标注器。输入是 JSON 数组，每项 {k,t,s}。' +
+      '判断每条新闻的【事发地国家】（不要用发布媒体所在地），输出 JSON 数组：' +
+      '[{"k":"原样返回k","iso2":"两位国家代码","confidence":"high|medium|low"}]。' +
+      '无法判断时 iso2 用空字符串。只输出 JSON，不要解释。';
+
+    const runBatch = async (batch) => {
+      const payload = batch.map(it => ({ k: it.k, t: it.t, s: it.s }));
+      const res = await llmChatMain({
+        provider: opts.provider,
+        apiKey: opts.apiKey,
+        baseUrl: opts.baseUrl,
+        model: opts.model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: JSON.stringify(payload) }
+        ]
+      });
+      if (!res || !res.ok) throw new Error((res && res.reason) || 'LLM 调用失败');
+      const m = String(res.text || '').match(/\[[\s\S]*\]/);
+      if (!m) throw new Error('返回内容不是 JSON 数组');
+      let arr;
+      try { arr = JSON.parse(m[0]); } catch (_) { throw new Error('JSON 解析失败'); }
+      let hit = 0;
+      for (const r of (Array.isArray(arr) ? arr : [])) {
+        if (!r || !r.k) continue;
+        const iso2 = String(r.iso2 || '').toUpperCase();
+        if (/^[A-Z]{2}$/.test(iso2)) {
+          task.results[r.k] = { iso2, confidence: r.confidence || 'medium', by: 'ai' };
+          hit++;
+        }
+      }
+      return hit;
+    };
+
+    const workers = Array.from({ length: Math.min(CONCURRENCY, queue.length) }, async () => {
+      while (queue.length && !task.cancelled) {
+        const batch = queue.shift();
+        try {
+          const hit = await runBatch(batch);
+          task.ok += hit;
+          task.fail += (batch.length - hit);
+        } catch (e) {
+          task.fail += batch.length;
+          if (task.errors.length < 8) task.errors.push(e && e.message);
+        } finally {
+          task.done += batch.length;
+          push();
+        }
+      }
+    });
+    await Promise.all(workers);
+    task.running = false;
+    push();
+    return {
+      ok: true,
+      cancelled: task.cancelled,
+      task: geoAiSnapshot(),
+      results: task.results,
+      errors: task.errors
+    };
   });
+
+  ipcMain.handle('geo-ai-stop', () => {
+    if (geoAiTask && geoAiTask.running) {
+      geoAiTask.cancelled = true;
+      return { ok: true };
+    }
+    return { ok: false, reason: '没有运行中的识别任务' };
+  });
+
+  ipcMain.handle('geo-ai-status', () => ({ ok: true, task: geoAiSnapshot() }));
 
   // ---------- 云端 TTS（OpenAI 兼容 audio/speech） ----------
   ipcMain.handle('tts-cloud', async (event, opts) => {
@@ -778,6 +887,178 @@ app.whenReady().then(() => {
     } catch (e) {
       writeLog('warn', 'tts-cloud failed: ' + (e && e.message));
       return { ok: false, reason: e && e.message };
+    }
+  });
+
+  // ---------- Edge TTS（免费，Sec-MS-GEC v2 签名） ----------
+  const EDGE_TTS_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
+  const EDGE_TTS_WSS = 'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1';
+  const EDGE_TTS_VER = '2-143.0.3650.96';
+  const EDGE_COPYRIGHT = 'Copyright (C) Microsoft Corporation. All rights reserved.';
+  const EDGE_SWAP1 = { w: 0xEF0569FB, s: 0x76F50F34, p: 0xC3EFEA97 };
+  const EDGE_SWAP2 = { w: 0xC31713DB, s: 0x1881CE3C, p: 0x35BD1EC9 };
+  const EDGE_MIX1 = [0xCF98B111, 0x87085B9F, 0x12CEB96D, 0x257E1D83];
+  const EDGE_MIX2 = [0xA27416F5, 0xD38396FF, 0x7C932B89, 0xBFA49F69];
+
+  function edgeSwapHalves(v) { return ((v << 16) | (v >>> 16)) >>> 0; }
+  function edgeSwapTerm(word, key, m) {
+    const sum = Math.imul(word, key) + Math.imul(edgeSwapHalves(word), m.w);
+    const product = Math.imul(edgeSwapHalves(sum), m.s) >>> 0;
+    return (Math.imul(edgeSwapHalves(product), m.p) + product) >>> 0;
+  }
+  function edgeSwapMul(value, ms) {
+    let v = value;
+    for (const m of ms) v = Math.imul(edgeSwapHalves(v), m) >>> 0;
+    return v;
+  }
+  // Sec-MS-GEC v2 = "<CS64 checksum>-<SHA-256>"，输入为微软版权声明 + v1 输入（ticks + token）
+  function edgeGec(input) {
+    const message = Buffer.from(EDGE_COPYRIGHT + input, 'utf8');
+    const digest = crypto.createHash('sha256').update(message).digest();
+    const k1 = (digest.readUInt32LE(0) | 1) >>> 0;
+    const k2 = (digest.readUInt32LE(4) | 1) >>> 0;
+    const padded = Buffer.alloc(Math.ceil(message.length / 8) * 8);
+    message.copy(padded);
+    let swapSum = 0, lastSwap = 0, mix = 0, mixSum = 0;
+    for (let off = 0; off < padded.length; off += 8) {
+      const w1 = padded.readUInt32LE(off);
+      const w2 = padded.readUInt32LE(off + 4);
+      const s1 = edgeSwapTerm(w1, k1, EDGE_SWAP1);
+      lastSwap = edgeSwapTerm(w2, k2, EDGE_SWAP2);
+      swapSum = (swapSum + s1 + lastSwap) >>> 0;
+      mix = edgeSwapMul(Math.imul(mix + w1, k1), EDGE_MIX1);
+      mixSum = (mixSum + mix) >>> 0;
+      mix = edgeSwapMul(Math.imul(mix + w2, k2), EDGE_MIX2);
+      mixSum = (mixSum + mix) >>> 0;
+    }
+    const checksum = Buffer.alloc(8);
+    checksum.writeUInt32LE(((lastSwap ^ mix) >>> 0), 0);
+    checksum.writeUInt32LE(((swapSum ^ mixSum) >>> 0), 4);
+    const hex = b => Buffer.from(b).toString('hex').toUpperCase();
+    return hex(checksum) + '-' + hex(digest);
+  }
+  function edgeGecParam() {
+    let ticks = BigInt(Date.now()) * 10000n + 116444736000000000n;
+    ticks = ticks - (ticks % 3000000000n); // 5 分钟窗口
+    return edgeGec(ticks.toString() + EDGE_TTS_TOKEN);
+  }
+  function edgeUuid() { return crypto.randomUUID().replace(/-/g, ''); }
+
+  function edgeSynthesize(text, voice, rate) {
+    return new Promise((resolve, reject) => {
+      const WebSocket = require('ws');
+      const url = EDGE_TTS_WSS + '?TrustedClientToken=' + EDGE_TTS_TOKEN +
+        '&Sec-MS-GEC=' + edgeGecParam() +
+        '&Sec-MS-GEC-Version=' + EDGE_TTS_VER +
+        '&ConnectionId=' + edgeUuid();
+      const ws = new WebSocket(url, {
+        headers: {
+          'Origin': 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
+          'Pragma': 'no-cache',
+          'Cache-Control': 'no-cache',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0'
+        }
+      });
+      const chunks = [];
+      let done = false;
+      const finish = (err, buf) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try { ws.terminate(); } catch (_) {}
+        err ? reject(err) : resolve(buf);
+      };
+      const timer = setTimeout(() => finish(new Error('edge tts timeout')), 20000);
+      ws.on('open', () => {
+        const ts = new Date().toISOString();
+        ws.send('X-Timestamp:' + ts + '\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n' +
+          '{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"true"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}');
+        const safe = String(text || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const pct = Math.round(((Number(rate) || 1) - 1) * 100);
+        const rateStr = (pct >= 0 ? '+' : '') + pct + '%';
+        const ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='zh-CN'><voice name='" + voice + "'><prosody rate='" + rateStr + "'>" + safe + '</prosody></voice></speak>';
+        ws.send('X-RequestId:' + edgeUuid() + '\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:' + ts + 'Z\r\nPath:ssml\r\n\r\n' + ssml);
+      });
+      ws.on('message', (data, isBinary) => {
+        if (isBinary) {
+          const buf = Buffer.from(data);
+          const len = buf.readUInt16BE(0);
+          const header = buf.slice(2, 2 + len).toString();
+          if (header.indexOf('Path:audio') >= 0) chunks.push(buf.slice(2 + len));
+        } else if (data.toString().indexOf('Path:turn.end') >= 0) {
+          if (!chunks.length) finish(new Error('no audio'));
+          else finish(null, Buffer.concat(chunks));
+        }
+      });
+      ws.on('error', (e) => finish(e));
+      ws.on('close', () => { if (!chunks.length) finish(new Error('closed without audio')); });
+    });
+  }
+
+  ipcMain.handle('tts-edge', async (event, opts) => {
+    opts = opts || {};
+    try {
+      const voice = /Neural$/i.test(opts.voice || '') ? opts.voice : 'zh-CN-XiaoxiaoNeural';
+      const buf = await edgeSynthesize(opts.text || '', voice, opts.rate);
+      return { ok: true, audio: buf.toString('base64') };
+    } catch (e) {
+      writeLog('warn', 'tts-edge failed: ' + (e && e.message));
+      return { ok: false, reason: e && e.message };
+    }
+  });
+
+  ipcMain.handle('piper-status', async () => {
+    try {
+      const dir = path.join(DATA_DIR, 'piper');
+      if (!fs.existsSync(dir)) return { ok: true, installed: false, exe: false, models: [] };
+      const exe = fs.existsSync(path.join(dir, 'piper.exe'));
+      const models = fs.readdirSync(dir).filter(f => /\.onnx$/i.test(f));
+      return { ok: true, installed: exe && models.length > 0, exe, models };
+    } catch (e) {
+      return { ok: false, reason: e && e.message };
+    }
+  });
+
+  ipcMain.handle('piper-open-dir', async () => {
+    try {
+      const dir = path.join(DATA_DIR, 'piper');
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+      await shell.openPath(dir);
+      return { ok: true, dir };
+    } catch (e) {
+      return { ok: false, reason: e && e.message };
+    }
+  });
+
+  // ---------- 导出 PDF（简报） ----------
+  ipcMain.handle('export-pdf', async (event, opts) => {
+    opts = opts || {};
+    let win = null;
+    try {
+      win = new BrowserWindow({
+        show: false,
+        width: 900,
+        height: 1200,
+        webPreferences: { offscreen: true, sandbox: true }
+      });
+      const html = opts.html || '<html><body>empty</body></html>';
+      await win.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+      await new Promise(r => setTimeout(r, 300));
+      const pdf = await win.webContents.printToPDF({
+        printBackground: true,
+        pageSize: 'A4',
+        margins: { top: 0.6, bottom: 0.6, left: 0.7, right: 0.7 }
+      });
+      const safe = String(opts.name || 'brief').replace(/[\\/:*?"<>|]/g, '_').slice(0, 80);
+      const file = path.join(app.getPath('downloads'), safe + '.pdf');
+      fs.writeFileSync(file, pdf);
+      shell.openPath(file);
+      return { ok: true, file };
+    } catch (e) {
+      writeLog('warn', 'export-pdf failed: ' + (e && e.message));
+      return { ok: false, reason: e && e.message };
+    } finally {
+      if (win) { try { win.destroy(); } catch (_) {} }
     }
   });
 
